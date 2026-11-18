@@ -1033,13 +1033,24 @@ def _inspect_spec_orb_state(allow_rescan=False):
         b = p_bgr[:, :, 0].astype(np.int16)
         g = p_bgr[:, :, 1].astype(np.int16)
         r = p_bgr[:, :, 2].astype(np.int16)
-        # Vivid cyan orb fill (present at 25%..100% spec energy when holding a spec-capable weapon)
+        # 1. Vivid deep-cyan orb fill (ONLY present when spec orb is UNACTIVE and weapon has a spec bar: R <= 42, B-R >= 80)
+        #    When the spec orb is ACTIVE, the orb background desaturates to a lighter teal-glow (R >= 49, B-R in 25..75),
+        #    so strong_cyan_px drops to 0 while active_glow_px spikes!
         strong_cyan_px = int(np.count_nonzero((b >= 115) & (g >= 95) & (r <= 42) & ((b - r) >= 80) & ((g - r) >= 60)))
-        # Cyan/teal tint (present in both unactive cyan orb and active cyan-glow ring, absent in grey no_spec orb)
+        # 2. Active cyan-teal glow pixels (present ONLY when spec orb is ACTIVE: R in 48..140, G >= 95, B >= 105, B-R in 25..80)
+        active_glow_px = int(
+            np.count_nonzero(
+                (r >= 48) & (r <= 140)
+                & (g >= 95) & (b >= 105)
+                & ((b - r) >= 25) & ((b - r) <= 80)
+                & ((g - r) >= 20)
+            )
+        )
+        # 3. Any cyan/teal tint (present in both unactive cyan orb and active cyan-glow ring, absent in grey no_spec orb)
         any_cyan_px = int(np.count_nonzero((b - r) >= 25))
-        return u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, any_cyan_px
+        return u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, active_glow_px, any_cyan_px
 
-    u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, any_cyan_px = _score_patch(patch_bgr, sx1, sy1)
+    u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, active_glow_px, any_cyan_px = _score_patch(patch_bgr, sx1, sy1)
 
     # One-time fallback calibration only if spec orb was never calibrated yet and no template matched
     if allow_rescan and not _spec_orb_calibrated and max(u_val, a_val, n_val) < 0.72:
@@ -1050,10 +1061,10 @@ def _inspect_spec_orb_state(allow_rescan=False):
         pm_box = clicking_areas.get("prot_mage", BASELINE_CLICKING_AREAS["prot_mage"])
         if _calibrate_spec_orb_from_screen(full_gray, pm_box[0], pm_box[1], sw, sh):
             sx1, sy1, sx2, sy2 = searching_areas["spec"]
-            sx2 = max(sx2, sx1 + tw + 4)
-            sy2 = max(sy2, sy1 + th + 4)
+            sx2 = max(sx2, sx1 + max_tw + 4)
+            sy2 = max(sy2, sy1 + max_th + 4)
             patch_bgr = full_bgr[sy1:sy2, sx1:sx2]
-            u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, any_cyan_px = _score_patch(patch_bgr, sx1, sy1)
+            u_val, u_loc, a_val, a_loc, n_val, n_loc, strong_cyan_px, active_glow_px, any_cyan_px = _score_patch(patch_bgr, sx1, sy1)
 
     inset_x = max(2, int(round(4 * ui_scale)))
     inset_y = max(2, int(round(4 * ui_scale)))
@@ -1067,32 +1078,40 @@ def _inspect_spec_orb_state(allow_rescan=False):
         )
 
     min_cyan = max(12, int(round(18 * (ui_scale ** 2))))
+    min_active_glow = max(20, int(round(35 * (ui_scale ** 2))))
     scores = {
         "unactive": u_val,
         "active": a_val,
         "no_spec": n_val,
         "strong_cyan_px": strong_cyan_px,
+        "active_glow_px": active_glow_px,
         "any_cyan_px": any_cyan_px,
     }
 
-    # 1. Non-cyan / grey orb (equipped weapon has NO Special Attack bar)
-    if (n_val >= 0.72 and n_val >= max(u_val, a_val) and strong_cyan_px < min_cyan) or (
-        any_cyan_px < min_cyan and u_val < 0.72
+    # 1. Active glowing spec orb (spec already queued — NEVER click again!)
+    #    Checked FIRST: an active spec orb has strong_cyan_px < min_cyan (its deep cyan fill turns into
+    #    a bright desaturated teal glow where R >= 48) OR matches spec_orb_active.png better than unactive.
+    if (
+        (a_val >= u_val and a_val >= 0.70 and any_cyan_px >= min_cyan)
+        or (active_glow_px >= min_active_glow and active_glow_px > strong_cyan_px * 2)
+        or (any_cyan_px >= min_cyan and strong_cyan_px < min_cyan)
     ):
+        if a_val >= 0.70 and active_tmpl is not None:
+            ah, aw = active_tmpl.shape[:2]
+            clicking_areas["spec"] = _box_from_loc(a_loc, aw, ah)
+        return "active", clicking_areas["spec"], scores
+
+    # 2. Non-cyan / grey orb (equipped weapon has NO Special Attack bar: both any_cyan_px and strong_cyan_px are ~0)
+    if any_cyan_px < min_cyan and strong_cyan_px < min_cyan:
         if n_val >= 0.72 and nospec_tmpl is not None:
             nh, nw = nospec_tmpl.shape[:2]
             clicking_areas["spec"] = _box_from_loc(n_loc, nw, nh)
         return "no_spec", clicking_areas["spec"], scores
 
-    # 2. Active glowing spec orb (spec already queued — do NOT click again)
-    if a_val >= u_val and a_val >= 0.75 and any_cyan_px >= min_cyan:
-        return "active", clicking_areas["spec"], scores
-
-    # 3. Cyan unactive spec orb (25%..100% energy, ready to click immediately with zero delay)
-    if u_val >= 0.72:
-        clicking_areas["spec"] = _box_from_loc(u_loc, tw, th)
-        return "cyan", clicking_areas["spec"], scores
+    # 3. Cyan unactive spec orb (25%..100% energy, has deep strong_cyan_px >= min_cyan, ready to click immediately)
     if strong_cyan_px >= min_cyan:
+        if u_val >= 0.72:
+            clicking_areas["spec"] = _box_from_loc(u_loc, tw, th)
         return "cyan", clicking_areas["spec"], scores
 
     return "no_spec", clicking_areas["spec"], scores
