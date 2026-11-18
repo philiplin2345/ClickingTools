@@ -10,7 +10,9 @@ import json
 import os
 from threading import Lock
 import threading
+import tkinter as tk
 from tqdm import tqdm
+import bank_architect
 from bank_architect import toggle_bank_architect
 
 CONFIG_FILE = "areas_config.json"
@@ -1463,6 +1465,7 @@ AUTO_EAT_COOLDOWN = 1.25              # Seconds (~2 ticks) to wait after auto-ea
 _cached_gmaul_box = None
 gmaul_armed = False
 _gmaul_core_tmpl = None
+_last_read_hp = None
 
 # Toggleable 7x4 inventory detection debug map state (toggled via F7)
 debug_inventory_detection = False
@@ -1914,6 +1917,8 @@ def refresh_combo_eat_cache_now(check_auto_eat=False, force_inventory_open=False
     if check_auto_eat:
         hp_strip = full_bgr[hy1 - uy1:hy2 - uy1, hx1 - ux1:hx2 - ux1]
         current_hp = read_hp_from_bar(hp_strip)
+        global _last_read_hp
+        _last_read_hp = current_hp
 
     is_inv_open = force_inventory_open or (
         current_hp is not None and _is_inventory_tab_selected_in_bgr(full_bgr, ux1, uy1)
@@ -2662,7 +2667,188 @@ threading.Thread(target=wait_for_menu_and_calibrate, daemon=True).start()
 # Start background inventory dwell watcher to pre-cache combo-eat slots and monitor HP bar
 threading.Thread(target=inventory_dwell_watcher_loop, daemon=True).start()
 
-# Keep the script running
-keyboard.wait()
 
+def start_always_on_top_overlay():
+    """
+    Launch a borderless, semi-transparent, draggable always-on-top HUD overlay window
+    showing all keybinds and live toggle/status states.
+    """
+    try:
+        root = tk.Tk()
+        root.title("OSRS ClickingTools HUD")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", 0.88)
+        root.configure(bg="#14171c", highlightthickness=1, highlightbackground="#3a4150")
+        root.geometry("+18+18")
+
+        drag_state = {"x": 0, "y": 0}
+
+        def _on_drag_start(event):
+            drag_state["x"] = event.x
+            drag_state["y"] = event.y
+
+        def _on_drag_motion(event):
+            nx = root.winfo_x() + (event.x - drag_state["x"])
+            ny = root.winfo_y() + (event.y - drag_state["y"])
+            root.geometry(f"+{nx}+{ny}")
+
+        # Header bar (draggable)
+        header = tk.Frame(root, bg="#1f242d", padx=8, pady=4)
+        header.pack(fill="x")
+        title_lbl = tk.Label(
+            header,
+            text="OSRS ClickingTools HUD  (Drag to move)",
+            font=("Consolas", 9, "bold"),
+            fg="#e5c07b",
+            bg="#1f242d",
+            anchor="w",
+        )
+        title_lbl.pack(side="left", fill="x", expand=True)
+        for w in (header, title_lbl):
+            w.bind("<ButtonPress-1>", _on_drag_start)
+            w.bind("<B1-Motion>", _on_drag_motion)
+
+        body = tk.Frame(root, bg="#14171c", padx=8, pady=6)
+        body.pack(fill="both", expand=True)
+
+        rows_spec = [
+            ("style", "Style / HP", "---"),
+            ("num0", "Numpad 0", "Melee + Spec"),
+            ("num1", "Numpad 1", "Mage Switch"),
+            ("num2", "Numpad 2", "Range Switch"),
+            ("num3", "Numpad 3", "Melee Switch"),
+            ("num4", "Numpad 4", "Prot Mage + Augury"),
+            ("num5", "Numpad 5", "Prot Range"),
+            ("num6", "Numpad 6", "Prot Melee"),
+            ("tilde", "` (Tilde)", "Auto-Style Switch"),
+            ("f6", "F6", "Bank Architect"),
+            ("f7", "F7", "Inv Debug Map"),
+            ("f8", "F8", "Combo Eat"),
+            ("f9", "F9", "AGS -> Gmaul"),
+            ("f10", "F10", "Calibrate UI"),
+            ("f11", "F11", "PKer Alarm"),
+            ("f12", "F12", "Barrage Spell"),
+            ("esc", "Esc", "Emergency Tele"),
+        ]
+
+        val_labels = {}
+        for idx, (row_key, key_text, desc_text) in enumerate(rows_spec):
+            k_lbl = tk.Label(
+                body,
+                text=f"{key_text:<10}",
+                font=("Consolas", 9, "bold"),
+                fg="#61afef",
+                bg="#14171c",
+                anchor="w",
+            )
+            k_lbl.grid(row=idx, column=0, sticky="w", padx=(0, 6), pady=1)
+
+            v_lbl = tk.Label(
+                body,
+                text=desc_text,
+                font=("Consolas", 9),
+                fg="#abb2bf",
+                bg="#14171c",
+                anchor="w",
+            )
+            v_lbl.grid(row=idx, column=1, sticky="w", pady=1)
+            val_labels[row_key] = v_lbl
+            for w in (k_lbl, v_lbl):
+                w.bind("<ButtonPress-1>", _on_drag_start)
+                w.bind("<B1-Motion>", _on_drag_motion)
+
+        def _refresh_hud():
+            try:
+                # Keep window enforced topmost above fullscreen-windowed games
+                root.attributes("-topmost", True)
+
+                hp_txt = f"{_last_read_hp:.0f}" if _last_read_hp is not None else "--"
+                hp_color = "#e06c75" if (_last_read_hp is not None and _last_read_hp < AUTO_EAT_HP_THRESHOLD) else "#98c379"
+                val_labels["style"].config(
+                    text=f"{current_equipped_style.upper():<5} | HP: {hp_txt} (<{int(AUTO_EAT_HP_THRESHOLD)} auto)",
+                    fg=hp_color,
+                )
+
+                # Highlight active style row (Numpad 1/2/3)
+                val_labels["num1"].config(
+                    text=f"Mage ({'Ice' if active_barrage_spell == 'ice_barrage' else 'Blood'})",
+                    fg="#61afef" if current_equipped_style == "mage" else "#abb2bf",
+                )
+                val_labels["num2"].config(
+                    text="Range Switch",
+                    fg="#98c379" if current_equipped_style == "range" else "#abb2bf",
+                )
+                val_labels["num3"].config(
+                    text="Melee Switch",
+                    fg="#e06c75" if current_equipped_style == "melee" else "#abb2bf",
+                )
+
+                # ` Auto-Style Switch
+                val_labels["tilde"].config(
+                    text=f"Auto-Style: {'ON [ARMED]' if auto_overhead_watching else 'OFF'}",
+                    fg="#98c379" if auto_overhead_watching else "#abb2bf",
+                )
+
+                # F6 Bank Architect
+                ba_on = bool(getattr(bank_architect, "running", False))
+                val_labels["f6"].config(
+                    text=f"Bank Sort:  {'RUNNING' if ba_on else 'OFF'}",
+                    fg="#98c379" if ba_on else "#abb2bf",
+                )
+
+                # F7 Inventory Debug
+                val_labels["f7"].config(
+                    text=f"Inv Debug:  {'ON' if debug_inventory_detection else 'OFF'}",
+                    fg="#98c379" if debug_inventory_detection else "#abb2bf",
+                )
+
+                # F8 Combo Eat cached counts
+                with _combo_cache_lock:
+                    hf_n = len(_combo_eat_cache.get("hard_food", []))
+                    br_n = sum(item[4] for item in _combo_eat_cache.get("brew", []))
+                    ka_n = len(_combo_eat_cache.get("karambwan", []))
+                val_labels["f8"].config(
+                    text=f"Combo Eat (F:{hf_n} B:{br_n} K:{ka_n})",
+                    fg="#e5c07b" if (hf_n + br_n + ka_n) > 0 else "#abb2bf",
+                )
+
+                # F9 AGS -> Gmaul
+                val_labels["f9"].config(
+                    text=f"AGS->Gmaul: {'ARMED!' if gmaul_armed else 'OFF'}",
+                    fg="#e06c75" if gmaul_armed else "#abb2bf",
+                )
+
+                # F10 UI Scale
+                val_labels["f10"].config(
+                    text=f"Calibrate (scale={ui_scale:.2f}x)",
+                    fg="#abb2bf",
+                )
+
+                # F11 PKer Alarm
+                val_labels["f11"].config(
+                    text=f"PKer Alarm: {'ARMED' if alarm_watching else 'OFF'}",
+                    fg="#98c379" if alarm_watching else "#abb2bf",
+                )
+
+                # F12 Barrage Spell
+                is_ice = active_barrage_spell == "ice_barrage"
+                val_labels["f12"].config(
+                    text=f"Spell: {'ICE BARRAGE' if is_ice else 'BLOOD BARRAGE'}",
+                    fg="#56b6c2" if is_ice else "#e06c75",
+                )
+            except Exception:
+                pass
+            root.after(150, _refresh_hud)
+
+        _refresh_hud()
+        root.mainloop()
+    except Exception as exc:
+        print(f"[Overlay] Failed to start HUD overlay: {exc}")
+
+
+# Launch the always-on-top keybind & status HUD overlay on its own daemon thread
+threading.Thread(target=start_always_on_top_overlay, daemon=True).start()
+
+# Keep the script running
 keyboard.wait()
