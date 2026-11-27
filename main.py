@@ -12,6 +12,8 @@ from threading import Lock
 import threading
 import tkinter as tk
 from tqdm import tqdm
+import automine
+import autowoodcut
 import bank_architect
 from bank_architect import toggle_bank_architect
 
@@ -1466,6 +1468,400 @@ _cached_gmaul_box = None
 gmaul_armed = False
 _gmaul_core_tmpl = None
 _last_read_hp = None
+_current_wild_level = None
+_last_wild_scan_time = 0.0
+WILD_SCAN_INTERVAL = 0.60  # Scan Wilderness level every ~0.6s (1 game tick) in background
+
+# OSRS Bold 12pt (b12_full) 15px-tall digit bitmaps (0..9) for reading 'Level: XX' below the minimap skull
+_WILD_DIGIT_BITMAPS = {
+    0: [
+        "..#####..",
+        ".#######.",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        ".#######.",
+        "..#####..",
+    ],
+    1: [
+        "...#...",
+        "..###..",
+        ".####..",
+        "##.##..",
+        "#..##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "...##..",
+        "..###..",
+        "#######",
+    ],
+    2: [
+        "..####....",
+        "..#####...",
+        ".#.....#..",
+        "........#.",
+        "........##",
+        "........#.",
+        ".......#..",
+        "......##..",
+        ".....#....",
+        "....#.....",
+        "...##.....",
+        "..#.......",
+        ".#........",
+        "###.......",
+        ".########.",
+    ],
+    3: [
+        ".######..",
+        "########.",
+        "#......##",
+        ".......##",
+        ".......##",
+        "......##.",
+        "..#####..",
+        "..#####..",
+        "......##.",
+        ".......##",
+        ".......##",
+        ".......##",
+        "#......##",
+        "########.",
+        ".######..",
+    ],
+    4: [
+        "#........",
+        "##.......",
+        "##.......",
+        "##.......",
+        "##.......",
+        "##.......",
+        "##...#...",
+        "##..##...",
+        "##..##...",
+        "##..##...",
+        "##..###..",
+        "#########",
+        "....##...",
+        "....##...",
+        ".....#...",
+    ],
+    5: [
+        ".#######",
+        "########",
+        "##......",
+        "##......",
+        "###.....",
+        ".####...",
+        ".....#..",
+        ".....##.",
+        "......##",
+        "......##",
+        "......##",
+        "......##",
+        ".#....##",
+        ".#....##",
+        "..####..",
+    ],
+    6: [
+        "...###...",
+        "...###...",
+        ".##...#..",
+        "##.......",
+        "##.......",
+        "##.......",
+        "##.###...",
+        "##.###...",
+        "###...##.",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        ".##...##.",
+        "..#...#..",
+        "...###...",
+    ],
+    7: [
+        "#########",
+        "#########",
+        ".......##",
+        "......##.",
+        "......##.",
+        ".....##..",
+        ".....##..",
+        "....##...",
+        "....##...",
+        "...##....",
+        "...##....",
+        "..##.....",
+        "..##.....",
+        "..##.....",
+        "..##.....",
+    ],
+    8: [
+        "..#####..",
+        ".#######.",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        ".##...##.",
+        "..#####..",
+        "..#####..",
+        ".##...##.",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        "##.....##",
+        ".#######.",
+        "..#####..",
+    ],
+    9: [
+        "..######..",
+        ".########.",
+        "##......##",
+        "##......##",
+        "##......##",
+        "##......##",
+        ".###....##",
+        "..########",
+        "...#######",
+        "........##",
+        "........##",
+        "........##",
+        "........##",
+        "........##",
+        "........##",
+    ],
+}
+
+# 15x47 binary bitmap of the yellow 'Level:' prefix rendered right below the Wilderness skull
+_WILD_LEVEL_PREFIX_BITMAP = [
+    "....#.......................................#..",
+    "...##.......................................##.",
+    "...##.......................................##.",
+    "...##.......................................##.",
+    "...##.......................................##.",
+    "...##.......................................##.",
+    "...##.........####.....#.....#.....####.....##.",
+    "...##.........#####....##....##....#####....##.",
+    "...##.......##....##...##....#...##....##...##.",
+    "...##.......##....##....##..#....##....##...##.",
+    "...##.......###...##....##.##....###...##...##.",
+    "...##.......######.......#.##....######.....##.",
+    "...##.......##............##.....##.........##.",
+    "...###.......#............##......#.........##.",
+    "....#######...######......#........######...#..",
+]
+
+_WILD_DIGIT_TMPLS = {
+    d: cv2.resize(
+        np.array([[1.0 if ch == "#" else 0.0 for ch in r] for r in rows], dtype=np.float32),
+        (10, 15),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    for d, rows in _WILD_DIGIT_BITMAPS.items()
+}
+_WILD_PREFIX_RAW = np.array(
+    [[1 if ch == "#" else 0 for ch in r] for r in _WILD_LEVEL_PREFIX_BITMAP], dtype=np.uint8
+)
+_WILD_PREFIX_DIL = cv2.dilate(_WILD_PREFIX_RAW, np.ones((2, 2), dtype=np.uint8)).astype(np.float32)
+
+
+def _get_wild_level_search_box():
+    """
+    Return the (x1, y1, x2, y2) region below the minimap where the Wilderness skull and 'Level: XX'
+    are located at a fixed offset relative to the Special Attack orb (and horizontally aligned with prayer_tag).
+    In wild_teleport_analysis.png & wild_teleport_analysis2.png:
+      - spec_orb is at (1564, 213) / (1575, 216)
+      - 'Level: 51' / 'Level: 56' is at (1658, 295, 1735, 310) / (1668, 298, 1745, 313)
+      -> Offset from spec_orb top-left is (+94, +82) to (+175, +98).
+    """
+    sbox = searching_areas.get("spec") or clicking_areas.get("spec")
+    pbox = clicking_areas.get("prayer_tag")
+    if isinstance(sbox, tuple) and len(sbox) == 4:
+        sx, sy = sbox[0], sbox[1]
+        x1 = max(0, int(round(sx + 65 * ui_scale)))
+        y1 = max(0, int(round(sy + 55 * ui_scale)))
+        x2 = int(round(sx + 215 * ui_scale))
+        y2 = int(round(sy + 135 * ui_scale))
+        if isinstance(pbox, tuple) and len(pbox) == 4:
+            px = pbox[0]
+            x1 = min(x1, max(0, int(round(px - 60 * ui_scale))))
+            x2 = max(x2, int(round(px + 65 * ui_scale)))
+        return (x1, y1, x2, y2)
+    if isinstance(pbox, tuple) and len(pbox) == 4:
+        px = pbox[0]
+        return (
+            max(0, int(round(px - 60 * ui_scale))),
+            int(round(255 * ui_scale)),
+            int(round(px + 65 * ui_scale)),
+            int(round(350 * ui_scale)),
+        )
+    return (1620, 260, 1775, 345)
+
+
+def read_wilderness_level_from_bgr(patch_bgr):
+    """
+    Detect and read the numeric Wilderness level ('Level: 1' .. 'Level: 56') from the BGR patch below the minimap.
+    Returns int (1..60) when inside the Wilderness, or None when not in the Wilderness.
+    """
+    if patch_bgr is None or patch_bgr.size == 0:
+        return None
+
+    b = patch_bgr[:, :, 0].astype(np.int16)
+    g = patch_bgr[:, :, 1].astype(np.int16)
+    r = patch_bgr[:, :, 2].astype(np.int16)
+
+    # Yellow 'Level: XX' text mask (captures both pure yellow and anti-aliased edge pixels)
+    yellow_mask = ((r > 120) & (g > 100) & (b < 80) & ((r - b) > 70)).astype(np.uint8)
+    if int(np.count_nonzero(yellow_mask)) < 35:
+        return None
+
+    # 1. Verify 'Level:' prefix is present using 2x2 dilated template correlation (handles 1x and rescaled fonts)
+    ph, pw = _WILD_PREFIX_DIL.shape[:2]
+    tw = max(12, int(round(pw * ui_scale)))
+    th = max(8, int(round(ph * ui_scale)))
+    if yellow_mask.shape[0] < th or yellow_mask.shape[1] < tw + 10:
+        return None
+
+    tmpl_dil = (
+        _WILD_PREFIX_DIL
+        if ui_scale == 1.0
+        else cv2.resize(_WILD_PREFIX_DIL, (tw, th), interpolation=cv2.INTER_LINEAR)
+    )
+    mask_dil = cv2.dilate(yellow_mask, np.ones((2, 2), dtype=np.uint8)).astype(np.float32)
+    res = cv2.matchTemplate(mask_dil, tmpl_dil, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if max_val < 0.62:
+        return None
+
+    # 2. Extract the 15px-tall digit strip immediately to the right of 'Level:'
+    lx, ly = max_loc
+    digit_x1 = min(yellow_mask.shape[1], lx + tw + max(1, int(round(3 * ui_scale))))
+    digit_x2 = min(yellow_mask.shape[1], digit_x1 + max(24, int(round(34 * ui_scale))))
+    digit_y1 = max(0, ly - 1)
+    digit_y2 = min(yellow_mask.shape[0], ly + th + 1)
+
+    digit_strip = yellow_mask[digit_y1:digit_y2, digit_x1:digit_x2]
+    if digit_strip.size == 0:
+        return None
+
+    # Trim top/bottom empty rows of the digit strip to align with the 15px digit templates
+    rows_any = np.where(digit_strip.any(axis=1))[0]
+    if len(rows_any) < 8:
+        return None
+    digit_strip = digit_strip[rows_any[0]:rows_any[-1] + 1, :]
+
+    # Segment horizontal column runs into 1 or 2 digits
+    col_any = digit_strip.any(axis=0)
+    runs = []
+    in_run = False
+    start = 0
+    for xi, val in enumerate(col_any):
+        if val and not in_run:
+            in_run = True
+            start = xi
+        elif not val and in_run:
+            in_run = False
+            runs.append((start, xi))
+    if in_run:
+        runs.append((start, len(col_any)))
+
+    digits = []
+    min_glyph_w = max(4, int(round(5 * ui_scale)))
+    for s, e in runs:
+        gw = e - s
+        glyph = digit_strip[:, s:e]
+        if gw < min_glyph_w or int(np.count_nonzero(glyph)) < 14:
+            continue
+        g_norm = cv2.resize(glyph.astype(np.float32), (10, 15), interpolation=cv2.INTER_NEAREST)
+        best_d = None
+        best_score = -1.0
+        for d, dt in _WILD_DIGIT_TMPLS.items():
+            sc = float(cv2.matchTemplate(g_norm, dt, cv2.TM_CCOEFF_NORMED)[0, 0])
+            if sc > best_score:
+                best_score = sc
+                best_d = d
+        if best_d is not None and best_score >= 0.45:
+            digits.append(best_d)
+        if len(digits) >= 2:
+            break
+
+    if not digits:
+        return None
+    val = int("".join(str(d) for d in digits))
+    return val if 1 <= val <= 60 else None
+
+
+def update_wilderness_level_now():
+    """Capture the fixed region below the minimap skull and update `_current_wild_level`."""
+    global _current_wild_level, _last_wild_scan_time
+    wx1, wy1, wx2, wy2 = _get_wild_level_search_box()
+    w = max(16, wx2 - wx1)
+    h = max(16, wy2 - wy1)
+    shot = pyautogui.screenshot(region=(wx1, wy1, w, h))
+    patch_bgr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+    _current_wild_level = read_wilderness_level_from_bgr(patch_bgr)
+    _last_wild_scan_time = time.time()
+    return _current_wild_level
+
+
+def _get_logout_boxes():
+    """
+    Derive the exact bounding boxes for:
+      1. `logout_tab_box` : The bottom-row Logout Door stone tab (directly below inventory_tag by +447px at 1.0x scale).
+      2. `logout_btn_box` : The red 'Click here to logout' button inside the Logout panel
+                            (offset (-87..+118, +363..+407) from inventory_tag top-left at 1.0x scale).
+    """
+    inv_box = clicking_areas.get("inventory_tag", BASELINE_CLICKING_AREAS["inventory_tag"])
+    ix1, iy1, ix2, iy2 = inv_box
+    logout_tab_box = (
+        ix1,
+        int(round(iy1 + 447 * ui_scale)),
+        ix2,
+        int(round(iy2 + 447 * ui_scale)),
+    )
+    # Inset the red 'Click here to logout' button box slightly so clicks always land squarely in the middle
+    logout_btn_box = (
+        max(0, int(round(ix1 - 65 * ui_scale))),
+        max(0, int(round(iy1 + 371 * ui_scale))),
+        max(1, int(round(ix1 + 95 * ui_scale))),
+        max(1, int(round(iy1 + 399 * ui_scale))),
+    )
+    return logout_tab_box, logout_btn_box
+
+
+@timing_decorator
+def emergency_logout(source="manual"):
+    """
+    Ultra-fast 1-tick auto-logout for >30 Wilderness (where teleporting is blocked):
+      1. Click the bottom-row Logout door tab (or press its hotkey / click directly)
+      2. Immediately click the red 'Click here to logout' button with minimal delay
+    """
+    global clicking, _combo_dwell_pause_until
+    clicking = False
+    if getattr(automine, "running", False):
+        automine.running = False
+        automine.status_text = "OFF"
+    _combo_dwell_pause_until = time.time() + 0.8
+
+    logout_tab_box, logout_btn_box = _get_logout_boxes()
+    fast_click_spot(logout_tab_box)
+    time.sleep(random.uniform(0.025, 0.038))
+    fast_click_spot(logout_btn_box)
+    print(f"[Logout] Emergency AUTO-LOGOUT triggered in >30 Wilderness (Wild={_current_wild_level}, source={source})!")
 
 # Toggleable 7x4 inventory detection debug map state (toggled via F7)
 debug_inventory_detection = False
@@ -1937,12 +2333,16 @@ def inventory_dwell_watcher_loop():
     Background daemon that:
       1. Keeps the next combo-eat slots (hard_food, brew, karambwan) and Granite Maul pre-cached
       2. Monitors the left-pillar RuneLite HP bar and automatically combo-eats when HP < 50
+      3. Periodically reads the Wilderness level ('Level: XX') below the minimap skull so `_current_wild_level`
+         is always cached for zero-delay emergency teleport (<=30 Wild) vs auto-logout (>30 Wild).
     """
     global _auto_eat_cooldown_until
     while True:
         try:
             now = time.time()
             if now >= _combo_dwell_pause_until:
+                if (now - _last_wild_scan_time) >= WILD_SCAN_INTERVAL:
+                    update_wilderness_level_now()
                 current_hp = refresh_combo_eat_cache_now(check_auto_eat=True)
                 if (
                     current_hp is not None
@@ -2334,9 +2734,32 @@ def fast_click_spot(area):
 
 @timing_decorator
 def emergency_teleport(source="manual"):
-    """Interrupt any ongoing clicking, click inventory tab + teleport item, then enable Protect Item prayer."""
-    global clicking
+    """
+    Emergency escape (triggered by Esc or F11 Wilderness Player Alarm):
+      - If Wilderness level is > 30 (where teleporting is impossible): immediately executes
+        ultra-fast 1-tick Auto-Logout (clicks Logout Door tab -> clicks 'Click here to logout' button).
+      - If Wilderness level is <= 30 (or outside the Wilderness): clicks Inventory tab + teleport item
+        (last inventory slot), then enables Protect Item prayer.
+    """
+    global clicking, _combo_dwell_pause_until
     clicking = False
+    if getattr(automine, "running", False):
+        automine.running = False
+        automine.status_text = "OFF"
+
+    # Use pre-cached Wilderness level for zero screenshot latency; only do a quick 10ms read if never scanned yet
+    wild_lvl = _current_wild_level
+    if wild_lvl is None and (time.time() - _last_wild_scan_time) > 2.5:
+        try:
+            wild_lvl = update_wilderness_level_now()
+        except Exception:
+            wild_lvl = None
+
+    if wild_lvl is not None and wild_lvl > 30:
+        emergency_logout(source=source)
+        return
+
+    _combo_dwell_pause_until = time.time() + 0.6
     fast_click_spot(clicking_areas["inventory_tag"])
     time.sleep(random.uniform(0.02, 0.03))
     fast_click_spot(clicking_areas["last_inventory_spot"])
@@ -2347,7 +2770,7 @@ def emergency_teleport(source="manual"):
     time.sleep(random.uniform(0.065, 0.08))
     activate_prayers("prot_item")
     fast_click_spot(clicking_areas["inventory_tag"])
-    print(f"[Teleport] Emergency teleport + Protect Item triggered ({source})!")
+    print(f"[Teleport] Emergency teleport + Protect Item triggered (Wild={wild_lvl}, source={source})!")
 
 
 def on_esc_press(e):
@@ -2638,7 +3061,36 @@ def bind_numpad_key(numpad_name, callback):
     )
 
 
-# Set up the listeners for Numpad 0-6, F6-F12, `, and Esc keys immediately (zero startup delay)
+def _get_panel_left_x():
+    panel_box = searching_areas.get("inventory_panel")
+    if isinstance(panel_box, tuple) and len(panel_box) == 4:
+        return max(400, panel_box[0] - int(round(90 * ui_scale)))
+    return 1400
+
+
+def on_f4_press(e):
+    """F4: Toggle Auto-Woodcut + Firemaking (chops nearest trees, then burns full inventory with Tinderbox)."""
+    if e.event_type == keyboard.KEY_DOWN:
+        autowoodcut.toggle_autowoodcut(
+            get_slots_fn=get_inventory_slot_boxes,
+            click_fn=fast_click_spot,
+            get_panel_left_fn=_get_panel_left_x,
+            get_ui_scale_fn=lambda: ui_scale,
+        )
+
+
+def on_f5_press(e):
+    """F5: Toggle Dynamic 3-Rock Powerminer (detects Cyan Player Tile + adjacent rocks & Shift-drops mined ore when full)."""
+    if e.event_type == keyboard.KEY_DOWN:
+        automine.toggle_automine(
+            get_slots_fn=get_inventory_slot_boxes,
+            click_fn=fast_click_spot,
+            get_panel_left_fn=_get_panel_left_x,
+            get_ui_scale_fn=lambda: ui_scale,
+        )
+
+
+# Set up the listeners for Numpad 0-6, F4-F12, `, and Esc keys immediately (zero startup delay)
 bind_numpad_key("numpad 0", on_numpad0_press)
 bind_numpad_key("numpad 1", on_numpad1_press)
 bind_numpad_key("numpad 2", on_numpad2_press)
@@ -2646,6 +3098,8 @@ bind_numpad_key("numpad 3", on_numpad3_press)
 bind_numpad_key("numpad 4", on_numpad4_press)
 bind_numpad_key("numpad 5", on_numpad5_press)
 bind_numpad_key("numpad 6", on_numpad6_press)
+keyboard.on_press_key("f4", on_f4_press)
+keyboard.on_press_key("f5", on_f5_press)
 keyboard.on_press_key("f6", toggle_bank_architect)
 keyboard.on_press_key("f7", toggle_inventory_debug)
 keyboard.on_press_key("f8", on_f8_press)
@@ -2657,7 +3111,7 @@ keyboard.on_press_key("`", toggle_auto_overhead_watcher)
 keyboard.on_press_key("esc", on_esc_press)
 print(
     "Listening for Numpad 0 (Melee+Spec), Numpad 1-3 (Mage/Range/Melee), Numpad 4-6 (Prot Mage/Range/Melee), "
-    "F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
+    "F4 (Woodcut+FM), F5 (Auto-Mine), F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
     "F10 (refresh), F11 (PKer alarm), and F12 (Ice/Blood Barrage). Press Ctrl+C to exit."
 )
 
@@ -2714,6 +3168,7 @@ def start_always_on_top_overlay():
 
         rows_spec = [
             ("style", "Style / HP", "---"),
+            ("wild", "Wilderness", "---"),
             ("num0", "Numpad 0", "Melee + Spec"),
             ("num1", "Numpad 1", "Mage Switch"),
             ("num2", "Numpad 2", "Range Switch"),
@@ -2722,6 +3177,8 @@ def start_always_on_top_overlay():
             ("num5", "Numpad 5", "Prot Range"),
             ("num6", "Numpad 6", "Prot Melee"),
             ("tilde", "` (Tilde)", "Auto-Style Switch"),
+            ("f4", "F4", "Woodcut + FM"),
+            ("f5", "F5", "Powerminer"),
             ("f6", "F6", "Bank Architect"),
             ("f7", "F7", "Inv Debug Map"),
             ("f8", "F8", "Combo Eat"),
@@ -2729,7 +3186,7 @@ def start_always_on_top_overlay():
             ("f10", "F10", "Calibrate UI"),
             ("f11", "F11", "PKer Alarm"),
             ("f12", "F12", "Barrage Spell"),
-            ("esc", "Esc", "Emergency Tele"),
+            ("esc", "Esc", "Emergency Escape"),
         ]
 
         val_labels = {}
@@ -2770,6 +3227,27 @@ def start_always_on_top_overlay():
                     fg=hp_color,
                 )
 
+                # Wilderness Level + active Emergency Method (<=30 TELEPORT vs >30 AUTO-LOGOUT)
+                is_deep_wild = _current_wild_level is not None and _current_wild_level > 30
+                if _current_wild_level is None:
+                    wild_txt = "Safe (Not in Wild)"
+                    wild_color = "#98c379"
+                    esc_method_txt = "TELEPORT + PROT ITEM"
+                    esc_color = "#98c379"
+                elif is_deep_wild:
+                    wild_txt = f"Lvl {_current_wild_level} (>30) -> LOGOUT"
+                    wild_color = "#e06c75"
+                    esc_method_txt = f"AUTO-LOGOUT (Lvl {_current_wild_level})"
+                    esc_color = "#e06c75"
+                else:
+                    wild_txt = f"Lvl {_current_wild_level} (<=30) -> TELE"
+                    wild_color = "#e5c07b"
+                    esc_method_txt = f"TELEPORT (Lvl {_current_wild_level})"
+                    esc_color = "#e5c07b"
+
+                val_labels["wild"].config(text=wild_txt, fg=wild_color)
+                val_labels["esc"].config(text=esc_method_txt, fg=esc_color)
+
                 # Highlight active style row (Numpad 1/2/3)
                 val_labels["num1"].config(
                     text=f"Mage ({'Ice' if active_barrage_spell == 'ice_barrage' else 'Blood'})",
@@ -2788,6 +3266,22 @@ def start_always_on_top_overlay():
                 val_labels["tilde"].config(
                     text=f"Auto-Style: {'ON [ARMED]' if auto_overhead_watching else 'OFF'}",
                     fg="#98c379" if auto_overhead_watching else "#abb2bf",
+                )
+
+                # F4 Woodcut + Firemaking
+                wc_on = bool(getattr(autowoodcut, "running", False))
+                wc_status = getattr(autowoodcut, "status_text", "RUNNING") if wc_on else "OFF"
+                val_labels["f4"].config(
+                    text=f"Woodcut+FM: {wc_status}",
+                    fg="#98c379" if wc_on else "#abb2bf",
+                )
+
+                # F5 Powerminer
+                am_on = bool(getattr(automine, "running", False))
+                am_status = getattr(automine, "status_text", "RUNNING") if am_on else "OFF"
+                val_labels["f5"].config(
+                    text=f"Powermine:  {am_status}",
+                    fg="#98c379" if am_on else "#abb2bf",
                 )
 
                 # F6 Bank Architect
