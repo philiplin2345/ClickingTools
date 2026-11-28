@@ -13,9 +13,35 @@ status_text = "OFF"
 TINDERBOX_TEMPLATE_PATH = os.path.join("images", "tinderbox.png")
 LOGS_TEMPLATE_PATH = os.path.join("images", "logs.png")
 FM_XP_ICON_PATH = os.path.join("images", "fm_xp_icon.png")
+WC_XP_ICON_PATH = os.path.join("images", "wc_xp_icon.png")
 XP_TOTAL_ICON_PATH = os.path.join("images", "xp_total_icon.png")
+CHAT_YOU_SWING_PATH = os.path.join("images", "chat_you_swing.png")
+CHAT_YOU_GET_SOME_PATH = os.path.join("images", "chat_you_get_some.png")
+CHAT_LOGS_SUFFIX_PATH = os.path.join("images", "chat_logs_suffix.png")
 
 _template_cache = {}
+_gray_template_cache = {}
+
+
+def _load_gray_template(path, ui_scale=1.0):
+    """Load a grayscale template (e.g. chatbox text snippet) resized to `ui_scale`."""
+    scale_key = round(float(ui_scale), 2)
+    cache_key = (path, scale_key)
+    if cache_key in _gray_template_cache:
+        return _gray_template_cache[cache_key]
+    if not os.path.exists(path):
+        return None
+    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if img is None or img.size == 0:
+        return None
+    if scale_key != 1.0:
+        th, tw = img.shape[:2]
+        rw = max(6, int(round(tw * scale_key)))
+        rh = max(6, int(round(th * scale_key)))
+        interp = cv2.INTER_AREA if scale_key < 1.0 else cv2.INTER_LINEAR
+        img = cv2.resize(img, (rw, rh), interpolation=interp)
+    _gray_template_cache[cache_key] = img
+    return img
 
 
 def _load_rgba_template(path, ui_scale=1.0):
@@ -307,14 +333,14 @@ def _snapshot_xp_digits_white_mask(digits_box):
     return (bgr[:, :, 0] > 195) & (bgr[:, :, 1] > 195) & (bgr[:, :, 2] > 195)
 
 
-def detect_fm_xp_icon_in_box(screen_or_box, ui_scale=1.0, threshold=0.76, is_bgr=False):
+def detect_skill_xp_icon_in_box(icon_path, screen_or_box, ui_scale=1.0, threshold=0.76, is_bgr=False):
     """
-    Search for the floating Firemaking XP drop icon (`images/fm_xp_icon.png`) inside either
-    a provided BGR patch (`is_bgr=True`) or a screen region box `(x1, y1, x2, y2)`.
+    Search for a floating skill XP drop icon (e.g. `images/fm_xp_icon.png` or `images/wc_xp_icon.png`)
+    inside either a provided BGR patch (`is_bgr=True`) or a screen region box `(x1, y1, x2, y2)`.
     Returns (score, rel_x, rel_y) if found, else None.
     """
-    fm_bgr, fm_mask = _load_rgba_template(FM_XP_ICON_PATH, ui_scale=ui_scale)
-    if fm_bgr is None:
+    icon_bgr, icon_mask = _load_rgba_template(icon_path, ui_scale=ui_scale)
+    if icon_bgr is None:
         return None
 
     if is_bgr:
@@ -326,15 +352,25 @@ def detect_fm_xp_icon_in_box(screen_or_box, ui_scale=1.0, threshold=0.76, is_bgr
         shot = pyautogui.screenshot(region=(x1, y1, w, h))
         roi = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
 
-    if roi is None or roi.shape[0] < fm_bgr.shape[0] or roi.shape[1] < fm_bgr.shape[1]:
+    if roi is None or roi.shape[0] < icon_bgr.shape[0] or roi.shape[1] < icon_bgr.shape[1]:
         return None
 
-    res = cv2.matchTemplate(roi, fm_bgr, cv2.TM_CCOEFF_NORMED, mask=fm_mask)
+    res = cv2.matchTemplate(roi, icon_bgr, cv2.TM_CCOEFF_NORMED, mask=icon_mask)
     res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
     if float(max_val) >= threshold:
         return float(max_val), int(max_loc[0]), int(max_loc[1])
     return None
+
+
+def detect_fm_xp_icon_in_box(screen_or_box, ui_scale=1.0, threshold=0.76, is_bgr=False):
+    """Search for the floating Firemaking XP drop icon (`images/fm_xp_icon.png`)."""
+    return detect_skill_xp_icon_in_box(FM_XP_ICON_PATH, screen_or_box, ui_scale=ui_scale, threshold=threshold, is_bgr=is_bgr)
+
+
+def detect_wc_xp_icon_in_box(screen_or_box, ui_scale=1.0, threshold=0.76, is_bgr=False):
+    """Search for the floating Woodcutting XP drop icon (`images/wc_xp_icon.png`)."""
+    return detect_skill_xp_icon_in_box(WC_XP_ICON_PATH, screen_or_box, ui_scale=ui_scale, threshold=threshold, is_bgr=is_bgr)
 
 
 def _get_fallback_xp_drop_boxes(screen_w, screen_h, panel_left, ui_scale=1.0):
@@ -414,11 +450,11 @@ def locate_chatbox_bounds(screen_bgr):
     cx2 = int(px + pw)
     cy2 = int(ry1 + py + ph)
 
-    # Bottom-most game message line sits at 86%..99% of the normal chatbox parchment height
-    # (excluding the scrollbar on the right ~24px)
-    bx1 = cx1 + 2
+    # Bottom-most game message line sits at ~84%..100% of the normal chatbox parchment height
+    # (~26px tall at 1.0x scale, giving clean margin for 15-17px text templates)
+    bx1 = cx1
     bx2 = max(bx1 + 100, cx2 - 24)
-    by1 = cy1 + int(round(ph * 0.86))
+    by1 = cy1 + int(round(ph * 0.84))
     by2 = min(sh, cy2)
 
     return {
@@ -428,9 +464,58 @@ def locate_chatbox_bounds(screen_bgr):
     }
 
 
+def classify_woodcut_chat_line(line_gray, ui_scale=1.0, threshold=0.72):
+    """
+    Classify the bottom game chatbox line during Woodcutting:
+      - Returns "swing"            if it matches "You swing your axe at the tree."
+      - Returns "get_regular_logs" if it matches "You get some logs." (1-log regular tree)
+      - Returns "get_special_logs" if it matches "You get some <x> logs." (Oak/Willow/Teak/Maple/Yew/Magic)
+      - Returns None otherwise.
+    """
+    if line_gray is None or line_gray.size == 0:
+        return None
+    lh, lw = line_gray.shape[:2]
+    s = float(ui_scale)
+
+    # 1. Check "You get some <x> logs." first (prefix "You get some" + suffix "logs." to its right)
+    t_ygs = _load_gray_template(CHAT_YOU_GET_SOME_PATH, ui_scale=ui_scale)
+    t_lgs = _load_gray_template(CHAT_LOGS_SUFFIX_PATH, ui_scale=ui_scale)
+    if (
+        t_ygs is not None
+        and t_lgs is not None
+        and lh >= t_ygs.shape[0]
+        and lw >= t_ygs.shape[1] + t_lgs.shape[1] + 4
+    ):
+        r_yg = cv2.matchTemplate(line_gray, t_ygs, cv2.TM_CCOEFF_NORMED)
+        _, v_yg, _, loc_yg = cv2.minMaxLoc(r_yg)
+        if float(v_yg) >= threshold and loc_yg[0] <= int(round(20 * s)):
+            # Search for "logs." strictly to the right of "You get some"
+            search_x = loc_yg[0] + t_ygs.shape[1]
+            sub_right = line_gray[:, search_x:]
+            if sub_right.shape[0] >= t_lgs.shape[0] and sub_right.shape[1] >= t_lgs.shape[1]:
+                r_lg = cv2.matchTemplate(sub_right, t_lgs, cv2.TM_CCOEFF_NORMED)
+                _, v_lg, _, loc_lg = cv2.minMaxLoc(r_lg)
+                gap = int(loc_lg[0])
+                if float(v_lg) >= threshold and int(round(2 * s)) <= gap <= int(round(145 * s)):
+                    if gap <= int(round(16 * s)):
+                        return "get_regular_logs"
+                    return "get_special_logs"
+
+    # 2. Check "You swing your axe at the tree."
+    t_sw = _load_gray_template(CHAT_YOU_SWING_PATH, ui_scale=ui_scale)
+    if t_sw is not None and lh >= t_sw.shape[0] and lw >= t_sw.shape[1]:
+        r_sw = cv2.matchTemplate(line_gray, t_sw, cv2.TM_CCOEFF_NORMED)
+        _, v_sw, _, loc_sw = cv2.minMaxLoc(r_sw)
+        if float(v_sw) >= threshold and loc_sw[0] <= int(round(20 * s)):
+            return "swing"
+
+    return None
+
+
 def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
     """
     Inspect a captured chatbox parchment image for:
+      - `line_gray`: grayscale image of the newest bottom message line (for template matching)
       - `bottom_ink_mask`: dark ink mask (gray < 95) on the newest bottom message line
       - `line_width_ratio`: horizontal ink span / chatbox width
       - `line_ink_px`: total dark ink pixels on the bottom line
@@ -444,7 +529,7 @@ def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
     y1 = max(0, min(bh - 2, bottom_rel_y1))
     y2 = max(y1 + 2, min(bh, bottom_rel_y2))
     x2 = max(20, bw - 24)
-    line_bgr = chat_bgr[y1:y2, 2:x2]
+    line_bgr = chat_bgr[y1:y2, 0:x2]
 
     line_gray = cv2.cvtColor(line_bgr, cv2.COLOR_BGR2GRAY)
     bottom_ink_mask = line_gray < 95
@@ -459,6 +544,7 @@ def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
         line_width_ratio = 0.0
 
     return {
+        "line_gray": line_gray,
         "bottom_ink_mask": bottom_ink_mask,
         "line_width_ratio": line_width_ratio,
         "line_ink_px": line_ink_px,
@@ -1096,6 +1182,8 @@ def autowoodcut_worker(
     blacklist = []
     just_finished_firemaking = False
     empty_tree_scans = 0
+    xp_bar_info = None
+    chat_info = None
 
     while running:
         try:
@@ -1128,9 +1216,26 @@ def autowoodcut_worker(
                     break
                 continue
 
-            # Capture full screen to locate player cyan tile & nearby standing trees
+            # Capture full screen to locate player cyan tile, XP bar, chatbox, and nearby standing trees
             shot = pyautogui.screenshot()
             screen_bgr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+            sh, sw = screen_bgr.shape[:2]
+
+            if xp_bar_info is None:
+                xp_bar_info = locate_xp_counter_bar(screen_bgr, ui_scale=ui_scale)
+                if xp_bar_info is not None:
+                    print(f"[AutoWoodcut] Anchored XP bar at {xp_bar_info['icon_box']} for Woodcutting XP detection.")
+            if chat_info is None:
+                cand_chat = locate_chatbox_bounds(screen_bgr)
+                if cand_chat is not None and (cand_chat["box"][3] - cand_chat["box"][1]) <= int(round(178 * ui_scale)):
+                    chat_info = cand_chat
+                    print(f"[AutoWoodcut] Anchored chatbox at {chat_info['box']} for swing/'You get some <x> logs.' detection.")
+
+            wc_drop_boxes = (
+                [xp_bar_info["drop_column"]]
+                if xp_bar_info is not None
+                else _get_fallback_xp_drop_boxes(sw, sh, panel_left, ui_scale=ui_scale)
+            )
 
             tile_box, found_fresh = _get_player_tile_with_fallback(screen_bgr, panel_left, last_tile_box)
             if found_fresh:
@@ -1169,83 +1274,210 @@ def autowoodcut_worker(
             empty_tree_scans = 0
             just_finished_firemaking = False
 
+            # Snapshot XP bar digits, floating WC XP icon, and chatbox bottom line BEFORE clicking the tree
+            prev_digits_mask = (
+                _snapshot_xp_digits_white_mask(xp_bar_info["digits_box"])
+                if xp_bar_info is not None
+                else None
+            )
+            prev_wc_icon_y = None
+            for box in wc_drop_boxes:
+                m = detect_wc_xp_icon_in_box(box, ui_scale=ui_scale, threshold=0.76)
+                if m is not None:
+                    prev_wc_icon_y = m[2]
+                    break
+            prev_chat_state = _snapshot_chatbox_fire_state(chat_info) if chat_info is not None else None
+            prev_blue_px = prev_chat_state["total_blue_px"] if prev_chat_state is not None else 0
+
             # Pick the nearest standing tree
             target = trees[0]
             tx, ty = target["center"]
-            status_text = f"CHOP ({occupied_count}/28)"
+            status_text = f"WALK TREE ({occupied_count}/28)"
             click_fn(target["click_box"])
             print(
                 f"[AutoWoodcut] Chopping nearest tree at ({tx},{ty}) "
                 f"dist={target['dist_tiles']:.1f}t rad={target['radius']:.0f} (inv={occupied_count}/28)"
             )
 
-            # Monitor chopping with strict anti-hang timeouts
+            # Two-Phase Woodcutting Monitor:
+            #   Phase 1 (Walking -> "You swing your axe at the tree."): waits walk_timeout for arrival.
+            #   Phase 2 (Actively Chopping): NEVER leaves the tree prematurely! Waits up to 25s per log
+            #           for Woodcutting XP drop OR "You get some <x> logs." OR Level-Up OR inventory +1,
+            #           and keeps chopping multi-log trees (Oak/Willow/Yew/etc.) until they fall!
             chop_start = time.time()
             last_progress_time = chop_start
+            last_canopy_check = chop_start
+            swinging = False
             gained_any_log = False
             last_occ = occupied_count
+            digits_changed_streak = 0
+            wc_icon_absent_frames = 0 if prev_wc_icon_y is not None else 2
 
-            # Initial walk + chop timeout (proportional to distance, capped tightly so unreachable trees never stall)
-            initial_timeout = min(8.5, max(4.8, 3.2 + target["dist_tiles"] * 0.50))
-            # Hard wall-clock cap for any single tree interaction (prevents infinite loops even if inventory flickers)
-            hard_max_cycle = 22.0
-            time.sleep(random.uniform(0.60, 0.80))
+            walk_timeout = min(9.0, max(5.2, 3.6 + target["dist_tiles"] * 0.55))
+            chop_per_log_timeout = 25.0
+            hard_max_cycle = 90.0  # Generous cap for multi-log Oak/Willow/Yew trees
+            time.sleep(random.uniform(0.45, 0.60))
 
             while running:
                 now = time.time()
                 if (now - chop_start) >= hard_max_cycle:
                     break
 
-                # If user temporarily switched to another side-panel tab mid-chop, don't misread
-                # Skills/Prayer/Magic icons as inventory slots (will auto-switch back between trees!)
-                if is_inv_open_fn is not None and not is_inv_open_fn():
-                    if (now - last_progress_time) >= (3.2 if gained_any_log else initial_timeout):
+                log_gained_reason = None
+                log_msg_kind = None
+
+                # --- Signal A: Chatbox ("You swing your axe..." / "You get some <x> logs." / Level-Up) ---
+                if chat_info is not None and prev_chat_state is not None:
+                    cur_chat = _snapshot_chatbox_fire_state(chat_info)
+                    if cur_chat is not None:
+                        if cur_chat["total_blue_px"] >= 100 and prev_blue_px < 60:
+                            log_gained_reason = f"wc_levelup (blue={cur_chat['total_blue_px']}px)"
+                        else:
+                            prev_ink = prev_chat_state["bottom_ink_mask"]
+                            cur_ink = cur_chat["bottom_ink_mask"]
+                            ink_diff = (
+                                int(np.count_nonzero(cur_ink != prev_ink))
+                                if cur_ink.shape == prev_ink.shape
+                                else 999
+                            )
+                            if ink_diff >= 35:
+                                kind = classify_woodcut_chat_line(cur_chat["line_gray"], ui_scale=ui_scale)
+                                if kind == "swing" and not swinging:
+                                    swinging = True
+                                    last_progress_time = now
+                                    prev_chat_state = cur_chat
+                                    prev_blue_px = cur_chat["total_blue_px"]
+                                    status_text = f"CHOP ({last_occ}/28)"
+                                    print("[AutoWoodcut] Chat: 'You swing your axe at the tree.' -> waiting patiently for log/XP...")
+                                elif kind in ("get_regular_logs", "get_special_logs"):
+                                    log_msg_kind = kind
+                                    log_gained_reason = f"chat_{kind}"
+                                    prev_chat_state = cur_chat
+                                    prev_blue_px = cur_chat["total_blue_px"]
+
+                # --- Signal B: XP Counter Bar white digits changed ---
+                if log_gained_reason is None and xp_bar_info is not None and prev_digits_mask is not None:
+                    cur_mask = _snapshot_xp_digits_white_mask(xp_bar_info["digits_box"])
+                    if cur_mask.shape == prev_digits_mask.shape:
+                        diff_px = int(np.count_nonzero(cur_mask != prev_digits_mask))
+                        if diff_px >= 6:
+                            digits_changed_streak += 1
+                            if digits_changed_streak >= 2:
+                                log_gained_reason = f"xp_bar_changed (diff={diff_px}px)"
+                                prev_digits_mask = cur_mask
+                                digits_changed_streak = 0
+                        else:
+                            digits_changed_streak = 0
+
+                # --- Signal C: Floating Woodcutting XP Icon (`[green tree] XX`) ---
+                if log_gained_reason is None:
+                    found_wc_y = None
+                    for box in wc_drop_boxes:
+                        m = detect_wc_xp_icon_in_box(box, ui_scale=ui_scale, threshold=0.76)
+                        if m is not None:
+                            found_wc_y = m[2]
+                            break
+                    if found_wc_y is None:
+                        wc_icon_absent_frames += 1
+                        if wc_icon_absent_frames >= 2:
+                            prev_wc_icon_y = None
+                    else:
+                        wc_icon_absent_frames = 0
+                        if prev_wc_icon_y is None or found_wc_y > prev_wc_icon_y + 18:
+                            log_gained_reason = f"wc_xp_icon (y={found_wc_y})"
+                        prev_wc_icon_y = found_wc_y
+
+                # --- Signal D: Inventory occupied slot count increased (only when Inventory tab is open!) ---
+                cur_occ = last_occ
+                if is_inv_open_fn is None or is_inv_open_fn():
+                    inv_poll = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
+                    cur_occ = sum(1 for info in inv_poll.values() if info["occupied"])
+                    if cur_occ >= 28:
+                        print("[AutoWoodcut] Inventory reached 28/28! Switching to Firemaking...")
                         break
-                    time.sleep(0.22)
-                    continue
+                    if cur_occ > last_occ and log_gained_reason is None:
+                        log_gained_reason = f"inv_gained ({last_occ}->{cur_occ})"
 
-                inv_poll = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
-                cur_occ = sum(1 for info in inv_poll.values() if info["occupied"])
-
-                # 1. Inventory just filled up -> switch immediately to Firemaking!
-                if cur_occ >= 28:
-                    print("[AutoWoodcut] Inventory reached 28/28! Switching to Firemaking...")
-                    break
-
-                # 2. Gained a log!
-                if cur_occ > last_occ:
-                    last_occ = cur_occ
+                # --- Handle Log Chopped! ---
+                if log_gained_reason is not None:
                     gained_any_log = True
+                    swinging = True
                     last_progress_time = now
-                    status_text = f"CHOP ({cur_occ}/28)"
+                    if cur_occ > last_occ:
+                        last_occ = cur_occ
+                    else:
+                        # Refresh inv count shortly after XP/chat drop so inventory reflects the new log
+                        time.sleep(0.18)
+                        if is_inv_open_fn is None or is_inv_open_fn():
+                            inv_chk = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
+                            last_occ = sum(1 for info in inv_chk.values() if info["occupied"])
+                    status_text = f"CHOP ({last_occ}/28)"
+                    print(f"[AutoWoodcut] Log chopped! ({log_gained_reason}, inv={last_occ}/28)")
 
-                    # Check if a standing tree is still immediately adjacent (<= 2.0 tiles) for multi-log trees
-                    # (Oak/Willow/Yew); normal 1-log trees turn into stumps immediately so we advance right away!
-                    time.sleep(random.uniform(0.22, 0.34))
+                    if last_occ >= 28:
+                        print("[AutoWoodcut] Inventory reached 28/28! Switching to Firemaking...")
+                        break
+
+                    # Refresh baselines for detecting subsequent logs on multi-log trees (Oak/Willow/Yew)
+                    if xp_bar_info is not None:
+                        prev_digits_mask = _snapshot_xp_digits_white_mask(xp_bar_info["digits_box"])
+                        digits_changed_streak = 0
+                    if chat_info is not None:
+                        ref_chat = _snapshot_chatbox_fire_state(chat_info)
+                        if ref_chat is not None:
+                            if log_msg_kind is None:
+                                log_msg_kind = classify_woodcut_chat_line(ref_chat["line_gray"], ui_scale=ui_scale)
+                            prev_chat_state = ref_chat
+                            prev_blue_px = ref_chat["total_blue_px"]
+
+                    # Regular 1-log tree ("You get some logs.") ALWAYS fells after 1 log -> advance immediately!
+                    if log_msg_kind == "get_regular_logs":
+                        time.sleep(random.uniform(0.20, 0.32))
+                        break
+
+                    # For Oak/Willow/Teak/Maple/Yew ("You get some <x> logs.") or XP-only signal:
+                    # Wait briefly for stump transition, then check if a tree canopy is still right beside us!
+                    time.sleep(random.uniform(0.28, 0.40))
                     chk_shot = pyautogui.screenshot()
                     chk_bgr = cv2.cvtColor(np.array(chk_shot), cv2.COLOR_RGB2BGR)
                     chk_tile, found_fresh = _get_player_tile_with_fallback(chk_bgr, panel_left, last_tile_box)
                     if found_fresh:
                         last_tile_box = chk_tile
                     nearby_trees = detect_standing_trees(chk_bgr, chk_tile, panel_left=panel_left)
-                    if not any(t["dist_tiles"] <= 1.95 for t in nearby_trees):
+                    if not any(t["dist_tiles"] <= 2.25 for t in nearby_trees):
+                        # Tree fell into a stump -> advance immediately to next tree!
+                        break
+                    last_canopy_check = time.time()
+                    continue
+
+                # --- Periodic stump check while actively swinging (in case another player felled our tree!) ---
+                if swinging and (now - last_canopy_check) >= 1.8 and (now - last_progress_time) >= 2.0:
+                    last_canopy_check = now
+                    chk_shot = pyautogui.screenshot()
+                    chk_bgr = cv2.cvtColor(np.array(chk_shot), cv2.COLOR_RGB2BGR)
+                    chk_tile, found_fresh = _get_player_tile_with_fallback(chk_bgr, panel_left, last_tile_box)
+                    if found_fresh:
+                        last_tile_box = chk_tile
+                    nearby_trees = detect_standing_trees(chk_bgr, chk_tile, panel_left=panel_left)
+                    if not any(t["dist_tiles"] <= 2.35 for t in nearby_trees):
+                        print("[AutoWoodcut] Tree beside player vanished (felled) -> moving to next tree.")
                         break
 
-                # 3. Tight idle timeout:
-                #    - Before first log: `initial_timeout` (4.8..8.5s) -> blacklist briefly if unreachable
-                #    - After a log: 3.2s max wait (multi-log trees drop logs fast; avoids stalling beside a neighbor tree!)
+                # --- Phase-aware timeout ---
                 elapsed_since_progress = now - last_progress_time
-                timeout_limit = 3.2 if gained_any_log else initial_timeout
+                timeout_limit = chop_per_log_timeout if swinging else walk_timeout
                 if elapsed_since_progress >= timeout_limit:
-                    if not gained_any_log:
+                    if not swinging and not gained_any_log:
                         blacklist.append((tx, ty, now + 10.0))
                         print(
-                            f"[AutoWoodcut] No log after {elapsed_since_progress:.1f}s -> "
+                            f"[AutoWoodcut] Never started chopping after {elapsed_since_progress:.1f}s -> "
                             f"blacklisting ({tx},{ty}) for 10s & rescanning."
                         )
+                    else:
+                        print(f"[AutoWoodcut] Chop wait timed out after {elapsed_since_progress:.1f}s -> rescanning trees.")
                     break
 
-                time.sleep(0.18)
+                time.sleep(0.10)
 
         except pyautogui.FailSafeException:
             print("[AutoWoodcut] PyAutoGUI fail-safe triggered (mouse in corner). Stopping.")
