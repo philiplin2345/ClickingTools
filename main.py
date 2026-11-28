@@ -1855,6 +1855,9 @@ def emergency_logout(source="manual"):
     if getattr(automine, "running", False):
         automine.running = False
         automine.status_text = "OFF"
+    if getattr(autowoodcut, "running", False):
+        autowoodcut.running = False
+        autowoodcut.status_text = "OFF"
     _combo_dwell_pause_until = time.time() + 0.8
 
     logout_tab_box, logout_btn_box = _get_logout_boxes()
@@ -2746,6 +2749,9 @@ def emergency_teleport(source="manual"):
     if getattr(automine, "running", False):
         automine.running = False
         automine.status_text = "OFF"
+    if getattr(autowoodcut, "running", False):
+        autowoodcut.running = False
+        autowoodcut.status_text = "OFF"
 
     # Use pre-cached Wilderness level for zero screenshot latency; only do a quick 10ms read if never scanned yet
     wild_lvl = _current_wild_level
