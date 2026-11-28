@@ -19,6 +19,8 @@ XP_TOTAL_ICON_PATH = os.path.join("images", "xp_total_icon.png")
 CHAT_YOU_SWING_PATH = os.path.join("images", "chat_you_swing.png")
 CHAT_YOU_GET_SOME_PATH = os.path.join("images", "chat_you_get_some.png")
 CHAT_LOGS_SUFFIX_PATH = os.path.join("images", "chat_logs_suffix.png")
+CHAT_FIRE_CATCHES_PATH = os.path.join("images", "chat_fire_catches.png")
+CHAT_CANT_LIGHT_FIRE_PATH = os.path.join("images", "chat_cant_light_fire.png")
 
 _template_cache = {}
 _gray_template_cache = {}
@@ -297,25 +299,50 @@ def is_axe_slot(slot_bgr, ui_scale=1.0, threshold=0.78):
     return _match_silhouette(slot_mask, axe_bin) >= threshold
 
 
+def classify_log_tier(slot_bgr, ui_scale=1.0, color_threshold=0.72, sil_threshold=0.82):
+    """
+    Classify whether `slot_bgr` contains burnable OSRS logs:
+      - Returns "regular" if it matches regular Logs by color+mask (`images/logs.png`) AND close wood hue/brightness
+      - Returns "special" if it matches the universal 3-log bundle silhouette (Oak/Willow/Teak/Maple/Yew/Magic)
+      - Returns None if it is an axe or any non-log item.
+    """
+    if is_axe_slot(slot_bgr, ui_scale=ui_scale):
+        return None
+    lg_bgr, lg_mask = _load_rgba_template(LOGS_TEMPLATE_PATH, ui_scale=ui_scale)
+    if lg_bgr is None:
+        return None
+
+    sh, sw = slot_bgr.shape[:2]
+    th, tw = lg_bgr.shape[:2]
+    sbgr = slot_bgr
+    if sh < th or sw < tw:
+        pad_y = max(0, (th - sh + 1) // 2 + 1)
+        pad_x = max(0, (tw - sw + 1) // 2 + 1)
+        sbgr = cv2.copyMakeBorder(slot_bgr, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
+
+    res = cv2.matchTemplate(sbgr, lg_bgr, cv2.TM_CCOEFF_NORMED, mask=lg_mask)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if float(max_val) >= color_threshold:
+        mx, my = int(max_loc[0]), int(max_loc[1])
+        sub = sbgr[my:my + th, mx:mx + tw]
+        mae = float(np.mean(np.abs(sub[lg_mask > 0].astype(np.float32) - lg_bgr[lg_mask > 0].astype(np.float32))))
+        if mae <= 14.0:
+            return "regular"
+        return "special"
+
+    slot_mask = _extract_item_silhouette(slot_bgr)
+    if _match_silhouette(slot_mask, lg_mask) >= sil_threshold:
+        return "special"
+    return None
+
+
 def is_logs_slot(slot_bgr, ui_scale=1.0, threshold=0.72):
     """
     Return True if `slot_bgr` contains ANY burnable OSRS logs (Normal, Oak, Willow, Teak,
     Maple, Mahogany, Yew, Magic, etc.) — and NEVER an axe or tinderbox.
-    Uses both color template matching (`images/logs.png`) and universal log silhouette matching
-    (the 3-log bundle shape shared by all OSRS log types).
     """
-    if is_axe_slot(slot_bgr, ui_scale=ui_scale):
-        return False
-    lg_bgr, lg_mask = _load_rgba_template(LOGS_TEMPLATE_PATH, ui_scale=ui_scale)
-    if lg_bgr is None:
-        return False
-    # 1. Exact color+mask match (Normal logs: ~0.98-1.00)
-    if match_masked_template_in_slot(slot_bgr, lg_bgr, lg_mask) >= threshold:
-        return True
-    # 2. Universal log-bundle silhouette match (Oak/Willow/Teak/Maple/Yew/Magic logs: ~0.95-1.00;
-    #    tinderbox scores ~0.66, axes score ~0.33 -> threshold 0.82 cleanly isolates logs!)
-    slot_mask = _extract_item_silhouette(slot_bgr)
-    return _match_silhouette(slot_mask, lg_mask) >= 0.82
+    return classify_log_tier(slot_bgr, ui_scale=ui_scale, color_threshold=threshold) is not None
 
 
 def _check_single_slot_occupied(detect_box, ui_scale=1.0):
@@ -579,6 +606,35 @@ def classify_woodcut_chat_line(line_gray, ui_scale=1.0, threshold=0.72):
     return None
 
 
+def classify_firemaking_chat_line(line_gray, ui_scale=1.0, threshold=0.72):
+    """
+    Exact template match for Firemaking chatbox messages:
+      - Returns "fire_catches" if it matches "The fire catches and the logs begin to burn."
+      - Returns "cant_light"   if it matches "You can't light a fire here."
+      - Returns None otherwise.
+    """
+    if line_gray is None or line_gray.size == 0:
+        return None
+    lh, lw = line_gray.shape[:2]
+    s = float(ui_scale)
+
+    t_catch = _load_gray_template(CHAT_FIRE_CATCHES_PATH, ui_scale=ui_scale)
+    if t_catch is not None and lh >= t_catch.shape[0] and lw >= t_catch.shape[1]:
+        r_c = cv2.matchTemplate(line_gray, t_catch, cv2.TM_CCOEFF_NORMED)
+        _, v_c, _, loc_c = cv2.minMaxLoc(r_c)
+        if float(v_c) >= threshold and loc_c[0] <= int(round(20 * s)):
+            return "fire_catches"
+
+    t_cant = _load_gray_template(CHAT_CANT_LIGHT_FIRE_PATH, ui_scale=ui_scale)
+    if t_cant is not None and lh >= t_cant.shape[0] and lw >= t_cant.shape[1]:
+        r_x = cv2.matchTemplate(line_gray, t_cant, cv2.TM_CCOEFF_NORMED)
+        _, v_x, _, loc_x = cv2.minMaxLoc(r_x)
+        if float(v_x) >= threshold and loc_x[0] <= int(round(20 * s)):
+            return "cant_light"
+
+    return None
+
+
 def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
     """
     Inspect a captured chatbox parchment image for:
@@ -792,10 +848,10 @@ def _tile_has_active_fire(screen_bgr, tile_box):
 
 def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=False, exclude_boxes=None):
     """
-    Find a clear, walkable, fire-free & tree-free ground tile (sunlit grass, shaded grass, OR dirt path)
-    ~1.8..4.5 tiles away from the player's cyan tile.
-    Explicitly avoids active burning fires and standing tree canopies so the character always moves
-    onto a genuinely burnable clear tile!
+    Find a clear, walkable, fire-free & tree-free ground tile ~1.8..4.5 tiles away from the player's
+    cyan tile. Works across ALL OSRS grass & path biomes (Lumbridge, Draynor, Varrock, Barbarian
+    Village bright grass S~175/V~165, shaded grass, dirt paths, and stone paving).
+    Explicitly avoids active burning fires, standing trees, and water/rivers!
     Returns click_box (x1, y1, x2, y2) or None.
     """
     sh, sw = screen_bgr.shape[:2]
@@ -811,28 +867,33 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
     lap_abs = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
     vp_mask = _build_viewport_ui_mask(sh, sw, panel_left, tile_box=tile_box)
 
-    # Walkable ground: sunlit grass, shaded grass, OR dirt paths/roads
-    grass_ground = (H >= 26) & (H <= 52) & (S >= 65) & (S <= 160) & (V >= 58) & (V <= 155)
-    dirt_ground = (H >= 14) & (H <= 32) & (S >= 35) & (S <= 105) & (V >= 85) & (V <= 165)
-    walkable = (grass_ground | dirt_ground).astype(np.uint8)
+    # Broad walkable ground: all grass biomes (including vivid Barbarian Village grass S~175, V~165),
+    # shaded grass, and dirt paths/roads — while excluding blue water/rivers (H 85..135)
+    grass_ground = (H >= 22) & (H <= 56) & (S >= 50) & (S <= 215) & (V >= 55) & (V <= 205)
+    dirt_ground = (H >= 10) & (H <= 34) & (S >= 25) & (S <= 125) & (V >= 75) & (V <= 195)
+    water_mask = (H >= 85) & (H <= 135) & (S >= 25)
+    walkable = ((grass_ground | dirt_ground) & (~water_mask)).astype(np.uint8)
 
     # Active fire flames mask (dilated so we never click on or adjacent to a burning fire!)
     flame_mask = ((H >= 4) & (H <= 34) & (S >= 140) & (V >= 140)).astype(np.uint8)
-    flame_dil = cv2.dilate(flame_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
+    flame_dil = cv2.dilate(flame_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33)))
 
-    # Standing tree canopy mask (dilated so we never click into a tree!)
-    canopy_mask = ((H >= 25) & (H <= 38) & (S >= 95) & (V >= 12) & (V <= 104)).astype(np.uint8)
-    canopy_dil = cv2.dilate(canopy_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+    # Exclude actual standing trees detected on screen (avoids falsely excluding smooth shaded grass!)
+    detected_trees = detect_standing_trees(screen_bgr, tile_box, panel_left=panel_left)
+    tree_block = np.zeros((sh, sw), dtype=np.uint8)
+    for t in detected_trees:
+        tcx, tcy = t["center"]
+        trad = max(22, int(round(t["radius"] + 16)))
+        cv2.circle(tree_block, (tcx, tcy), trad, 255, -1)
 
     walkable = cv2.bitwise_and(walkable, (vp_mask > 0).astype(np.uint8))
     walkable[flame_dil > 0] = 0
-    walkable[canopy_dil > 0] = 0
+    walkable[tree_block > 0] = 0
 
     if prefer_east:
         ring1 = [(2.8, 0.0), (2.4, -1.2), (2.4, 1.2), (2.0, 0.0)]
         ring2 = [(3.8, 0.0), (3.5, -1.5), (3.5, 1.5), (1.8, -2.0), (1.8, 2.0)]
     else:
-        # Ring 1: fresh parallel firemaking lane (North/South/East/diagonals); Ring 2: wider escape if crowded!
         ring1 = [
             (0.0, -2.0), (0.0, 2.0), (2.0, -1.5), (2.0, 1.5),
             (2.4, 0.0), (-2.0, -1.5), (-2.0, 1.5), (-2.4, 0.0),
@@ -849,7 +910,9 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
     half_h = max(12, int(round(th * 0.36)))
 
     best_box = None
-    best_score = 0.52  # Require >= 52% clean walkable ground (zero fire, zero tree canopy)
+    best_score = 0.50
+    fallback_box = None
+    fallback_lap = 18.0
 
     for dx, dy in offsets:
         cx = int(round(pcx + dx * tw))
@@ -867,44 +930,52 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
             for eb in exclude_boxes
         ):
             continue
-        # Reject immediately if ANY active fire flame pixel is inside or right next to this tile
-        if np.any(flame_dil[y1:y2, x1:x2] > 0):
+        if np.any(flame_dil[y1:y2, x1:x2] > 0) or np.any(tree_block[y1:y2, x1:x2] > 0):
+            continue
+        if np.any(water_mask[y1:y2, x1:x2]):
             continue
         patch = walkable[y1:y2, x1:x2]
         if patch.size == 0:
             continue
-        # Also reject high-texture non-ground obstacles (e.g., fences/walls/bushes)
-        if float(lap_abs[y1:y2, x1:x2].mean()) > 22.0:
+        patch_lap = float(lap_abs[y1:y2, x1:x2].mean())
+        if patch_lap > 22.0:
             continue
+
+        ch = max(7, int(round(tw * 0.14)))
+        cv_h = max(7, int(round(th * 0.14)))
+        cand_box = (
+            max(0, cx - ch),
+            max(0, cy - cv_h),
+            min(sw - 1, cx + ch),
+            min(sh - 1, cy + cv_h),
+        )
+        # Keep a biome-agnostic smooth-ground fallback (e.g. stone plaza/paving)
+        if patch_lap < fallback_lap:
+            fallback_lap = patch_lap
+            fallback_box = cand_box
+
         frac = float(np.mean(patch > 0))
         if frac > best_score:
             best_score = frac
-            ch = max(7, int(round(tw * 0.14)))
-            cv_h = max(7, int(round(th * 0.14)))
-            best_box = (
-                max(0, cx - ch),
-                max(0, cy - cv_h),
-                min(sw - 1, cx + ch),
-                min(sh - 1, cy + cv_h),
-            )
+            best_box = cand_box
             if frac >= 0.88:
                 break
 
-    return best_box
+    return best_box if best_box is not None else fallback_box
 
 
 def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_label=""):
     """
-    Move the character onto a verified fire-free, tree-free walkable tile (trying up to 2 distinct
-    directions if the first click didn't produce walking motion — e.g. blocked by a fence or stray
-    'Use Tinderbox' cursor).
+    Move the character onto a verified fire-free, tree-free walkable tile.
+    Handles stray 'Use Tinderbox ->' cursor state (if click 1 cancels 'Use Tinderbox' without walking,
+    immediately re-clicks the same clear tile once before trying another direction).
     Returns updated `last_tile_box`.
     """
     global status_text
     status_text = "MOVE CLEAR TILE"
     tried_boxes = []
 
-    for move_try in range(2):
+    for move_try in range(3):
         if not running:
             break
         shot = pyautogui.screenshot()
@@ -914,14 +985,19 @@ def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_labe
         if found_fresh:
             last_tile_box = tile_box
 
-        clear_box = find_open_grass_tile(
-            scr, tile_box, panel_left=panel_left, prefer_east=False, exclude_boxes=tried_boxes
-        )
-        if clear_box is None:
-            time.sleep(random.uniform(0.35, 0.50))
-            continue
+        # On try 1, if try 0 didn't move (could have cancelled a stray 'Use Tinderbox' cursor!),
+        # re-click the SAME clear box once; on try 2, pick a fresh direction via exclude_boxes.
+        if move_try == 1 and tried_boxes:
+            clear_box = tried_boxes[-1]
+        else:
+            clear_box = find_open_grass_tile(
+                scr, tile_box, panel_left=panel_left, prefer_east=False, exclude_boxes=tried_boxes
+            )
+            if clear_box is None:
+                time.sleep(random.uniform(0.35, 0.50))
+                continue
+            tried_boxes.append(clear_box)
 
-        tried_boxes.append(clear_box)
         prev_bg = _capture_player_surround_gray(tile_box, sw, sh)
         print(f"[AutoWoodcut] {reason_label} -> moving to clear tile {clear_box} (try {move_try + 1})")
         click_fn(clear_box)
@@ -943,14 +1019,12 @@ def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_labe
                         stopped_since = time.time()
                     elif (time.time() - stopped_since) >= 0.35:
                         break
-                elif not moved and (time.time() - move_start) >= 0.85:
-                    # First click didn't move character (e.g. obstacle or stray 'Use Tinderbox' state)
+                elif not moved and (time.time() - move_start) >= 0.75:
                     break
             prev_bg = cur_bg
             time.sleep(0.14)
 
         if moved:
-            # Refresh player tile box after arriving
             shot2 = pyautogui.screenshot()
             scr2 = cv2.cvtColor(np.array(shot2), cv2.COLOR_RGB2BGR)
             new_tile, fresh2 = _get_player_tile_with_fallback(scr2, panel_left, last_tile_box)
@@ -1083,6 +1157,13 @@ def _wait_for_firemaking_xp_drop(
                     return True, f"chat_levelup (blue={cur_chat['total_blue_px']}px, {elapsed:.2f}s)"
 
                 # 3B: "The fire catches and the logs begin to burn." printed on bottom line
+                prev_two = prev_chat_state.get("two_lines_ink_mask", prev_chat_state["bottom_ink_mask"])
+                cur_two = cur_chat.get("two_lines_ink_mask", cur_chat["bottom_ink_mask"])
+                two_diff = int(np.count_nonzero(cur_two != prev_two)) if cur_two.shape == prev_two.shape else 999
+
+                if two_diff >= 45 and classify_firemaking_chat_line(cur_chat.get("line_gray"), ui_scale=ui_scale) == "fire_catches":
+                    return True, f"chat_fire_catches_exact ({elapsed:.2f}s)"
+
                 prev_ink = prev_chat_state["bottom_ink_mask"]
                 cur_ink = cur_chat["bottom_ink_mask"]
                 if cur_ink.shape == prev_ink.shape:
@@ -1113,20 +1194,21 @@ def burn_inventory_logs(
     click_fn,
     get_panel_left_fn,
     get_ui_scale_fn,
-    locked_slots,
     last_tile_box,
     ensure_inv_open_fn=None,
 ):
     """
-    Two-Phase XP-Drop + Chatbox Synchronized Firemaking:
+    Two-Phase XP-Drop + Chatbox Synchronized Firemaking (scans ALL 28 slots live — no static slot lock!):
       1. Ensures the Inventory tab is open (auto-switches back if user clicked Skills/Prayer/etc.).
       2. Locates Tinderbox dynamically via masked RGBA template matching.
-      3. Locates the OSRS XP Counter Bar (if visible), floating XP drop region(s), and Chatbox.
+      3. Scans ALL 28 inventory slots live and selects EVERY burnable log slot (skipping Tinderbox,
+         all axes via `is_axe_slot`, and any non-log items). Burns regular logs before higher-tier
+         special logs (`oak`, `willow`, etc.) so mid-round FM level-ups unlock higher logs immediately!
       4. For each burnable log slot:
-         - Ensures Inventory tab is still open before clicking Tinderbox -> Log.
+         - Checks active fire on current tile before every log and steps off if needed.
          - Phase 1 (<= 1.25s): Confirms the log slot emptied (log dropped onto the ground).
-           If the slot is STILL occupied after 1.25s, the tile is blocked ("You can't light a fire here.")
-           -> immediately steps to an open grass tile and retries!
+           If still occupied, moves to a verified fire-free clear tile and retries (if it still
+           cannot be burned due to insufficient Firemaking level, skips cleanly without looping!).
          - Phase 2 (<= 30s): Waits STRICTLY for fire confirmation (XP bar change, floating Firemaking
            XP icon, chatbox "The fire catches and the logs begin to burn.", or Level-Up dialogue).
          - Waits ~1 OSRS tick (0.55-0.75s) AFTER confirmation before lighting the next log.
@@ -1170,32 +1252,32 @@ def burn_inventory_logs(
             "XP counter bar hidden -> watching floating Firemaking XP icon regions."
         )
 
+    # Scan ALL 28 slots LIVE every round (never limited by starting inventory occupancy!).
+    # Burn regular logs first, then special (<x>) logs so FM level-ups during regular logs unlock higher tiers.
     ordered_slots = get_slots_fn(zigzag=True, detect_hw_base=26, detect_hh_base=24)
-    log_slots = []
-    skipped_axes = []
+    regular_log_slots = []
+    special_log_slots = []
     for row, col, detect_box, click_box in ordered_slots:
         rc = (row, col)
-        if rc == tb_rc or rc in locked_slots:
+        if rc == tb_rc:
             continue
         info = inv_state.get(rc)
         if not (info and info["occupied"]):
             continue
-        # Hard guard: NEVER use Tinderbox on an axe (even if user equipped/moved an axe mid-session!)
-        # and ONLY burn slots that actually match the OSRS logs sprite/silhouette (Normal/Oak/Willow/Yew/etc.)
-        if is_axe_slot(info["bgr"], ui_scale=ui_scale):
-            locked_slots.add(rc)
-            skipped_axes.append(rc)
-            continue
-        if not is_logs_slot(info["bgr"], ui_scale=ui_scale):
-            continue
-        log_slots.append((rc, detect_box, click_box))
+        tier = classify_log_tier(info["bgr"], ui_scale=ui_scale)
+        if tier == "regular":
+            regular_log_slots.append((rc, detect_box, click_box))
+        elif tier == "special":
+            special_log_slots.append((rc, detect_box, click_box))
 
-    if skipped_axes:
-        print(f"[AutoWoodcut] Auto-locked axe slot(s) {skipped_axes} so Tinderbox will never click them.")
-
+    log_slots = regular_log_slots + special_log_slots
     if not log_slots:
         print("[AutoWoodcut] No burnable log slots found in inventory.")
         return 0, last_tile_box
+    print(
+        f"[AutoWoodcut] Found {len(log_slots)} log slots to burn "
+        f"(regular={len(regular_log_slots)}, special={len(special_log_slots)})."
+    )
 
     # Locate chatbox parchment bounds (normal chatbox, height ~150..178px; refreshed after Phase 1 if a level-up banner was up)
     chat_info = locate_chatbox_bounds(scr0)
@@ -1278,6 +1360,9 @@ def burn_inventory_logs(
             if ensure_inv_open_fn is not None:
                 ensure_inv_open_fn()
 
+            # Snapshot chatbox right before clicking so we detect "You can't light a fire here." instantly!
+            pre_click_chat = _snapshot_chatbox_fire_state(chat_info) if chat_info is not None else None
+
             # Click Tinderbox -> Click Log
             status_text = f"FIRE {fires_lit + 1}/{total_logs}"
             click_fn(tb_click_box)
@@ -1287,18 +1372,28 @@ def burn_inventory_logs(
             click_fn(log_click_box)
 
             # Phase 1: Confirm the log actually left the inventory slot (dropped on ground to start lighting).
-            # If the slot is STILL occupied after ~1.25s, the tile is blocked ("You can't light a fire here.")
-            # -> retry immediately after stepping to clear grass (no 9-second stall!).
+            # Also detects "You can't light a fire here." immediately (~0.3s) so we move off fire tiles fast!
             drop_start = time.time()
             log_dropped = False
+            cant_light_here = False
             while running and (time.time() - drop_start) < 1.25:
                 time.sleep(0.10)
                 if not _check_single_slot_occupied(detect_box, ui_scale=ui_scale):
                     log_dropped = True
                     break
+                if chat_info is not None and pre_click_chat is not None:
+                    c_now = _snapshot_chatbox_fire_state(chat_info)
+                    if c_now is not None:
+                        p2 = pre_click_chat.get("two_lines_ink_mask", pre_click_chat["bottom_ink_mask"])
+                        c2 = c_now.get("two_lines_ink_mask", c_now["bottom_ink_mask"])
+                        if (c2.shape != p2.shape or int(np.count_nonzero(c2 != p2)) >= 35):
+                            if classify_firemaking_chat_line(c_now.get("line_gray"), ui_scale=ui_scale) == "cant_light":
+                                cant_light_here = True
+                                break
 
             if not log_dropped:
-                print(f"[AutoWoodcut] Slot {rc} stayed occupied after click (blocked tile / missed click) -> moving & retrying.")
+                why = "chat: 'You can't light a fire here.'" if cant_light_here else "blocked tile / missed click"
+                print(f"[AutoWoodcut] Slot {rc} stayed occupied ({why}) -> moving to clear tile & retrying.")
                 continue
 
             # Phase 2: Log is on the ground and lighting is in progress -> wait STRICTLY for confirmation:
@@ -1341,9 +1436,10 @@ def burn_inventory_logs(
 
         if not burned and running:
             consecutive_fails += 1
-            print(f"[AutoWoodcut] Slot {rc} did not confirm XP drop (consecutive_fails={consecutive_fails}).")
+            print(f"[AutoWoodcut] Slot {rc} could not be burned (blocked or FM level too low; consecutive_fails={consecutive_fails}).")
             if consecutive_fails >= 3:
-                print("[AutoWoodcut] Too many consecutive unconfirmed fires; exiting firemaking phase.")
+                status_text = "FM LVL / BLOCKED"
+                print("[AutoWoodcut] 3 consecutive logs could not be burned (FM level too low for remaining logs or area blocked); exiting firemaking phase.")
                 break
 
     print(f"[AutoWoodcut] Firemaking phase finished! Lit {fires_lit}/{total_logs} fires.")
@@ -1378,34 +1474,30 @@ def autowoodcut_worker(
     status_text = "STARTING"
     ui_scale = get_ui_scale_fn()
 
-    # Always make sure Inventory tab is open before initial slot/Tinderbox snapshot
+    # Startup diagnostic check (no static locked_slots — every firemaking round dynamically scans all 28 slots!)
     if ensure_inv_open_fn is not None:
         ensure_inv_open_fn()
 
     init_inv = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
     tb_match = find_tinderbox_slot(init_inv, ui_scale=ui_scale)
     tb_rc = tb_match[0] if tb_match is not None else None
-
-    locked_slots = set()
-    preexisting_logs = 0
-    for rc, info in init_inv.items():
-        if not info["occupied"]:
-            continue
-        if rc == tb_rc:
-            locked_slots.add(rc)
-        elif is_logs_slot(info["bgr"], ui_scale=ui_scale):
-            preexisting_logs += 1
-        else:
-            locked_slots.add(rc)
+    init_logs = sum(
+        1 for rc, info in init_inv.items()
+        if info["occupied"] and rc != tb_rc and is_logs_slot(info["bgr"], ui_scale=ui_scale)
+    )
+    init_axes = sum(
+        1 for rc, info in init_inv.items()
+        if info["occupied"] and is_axe_slot(info["bgr"], ui_scale=ui_scale)
+    )
 
     if tb_rc is not None:
         print(
-            f"[AutoWoodcut] Tinderbox detected at {tb_rc}. Locked {len(locked_slots)} gear/tool slots "
-            f"(pre-existing logs={preexisting_logs}, burnable capacity={28 - len(locked_slots)})."
+            f"[AutoWoodcut] Tinderbox detected at {tb_rc} (axes={init_axes}, logs={init_logs}). "
+            "Firemaking will dynamically burn ALL burnable logs across all 28 slots when full."
         )
     else:
         print(
-            f"[AutoWoodcut] Warning: Tinderbox not detected at startup! Locked {len(locked_slots)} slots. "
+            f"[AutoWoodcut] Warning: Tinderbox not detected at startup (axes={init_axes}, logs={init_logs}). "
             "Put a Tinderbox in your inventory before it fills up."
         )
 
@@ -1431,13 +1523,12 @@ def autowoodcut_worker(
             inv_now = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
             occupied_count = sum(1 for info in inv_now.values() if info["occupied"])
 
-            if occupied_count >= 28 and len(locked_slots) < 28:
+            if occupied_count >= 28:
                 fires_lit, last_tile_box = burn_inventory_logs(
                     get_slots_fn=get_slots_fn,
                     click_fn=click_fn,
                     get_panel_left_fn=get_panel_left_fn,
                     get_ui_scale_fn=get_ui_scale_fn,
-                    locked_slots=locked_slots,
                     last_tile_box=last_tile_box,
                     ensure_inv_open_fn=ensure_inv_open_fn,
                 )
@@ -1446,8 +1537,8 @@ def autowoodcut_worker(
                 if not running:
                     break
                 if fires_lit == 0:
-                    # Avoid tight retry spam if inventory is full of non-burnable items or missing Tinderbox
-                    time.sleep(1.5)
+                    # Avoid tight retry spam if inventory is full of unburnable logs (FM lvl too low) or missing Tinderbox
+                    time.sleep(2.0)
                 continue
 
             # Capture full screen to locate player cyan tile, XP bar, chatbox, and nearby standing trees
