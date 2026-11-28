@@ -812,27 +812,39 @@ def _wait_for_firemaking_xp_drop(
     return False, "timeout"
 
 
-def burn_inventory_logs(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_fn, locked_slots, last_tile_box):
+def burn_inventory_logs(
+    get_slots_fn,
+    click_fn,
+    get_panel_left_fn,
+    get_ui_scale_fn,
+    locked_slots,
+    last_tile_box,
+    ensure_inv_open_fn=None,
+):
     """
-    Two-Phase XP-Drop Synchronized Firemaking:
-      1. Locates Tinderbox dynamically via masked RGBA template matching.
-      2. Locates the OSRS XP Counter Bar (if visible) and floating XP drop region(s).
-      3. For each burnable log slot:
-         - Snapshots the XP bar white digits & any lingering floating FM icon BEFORE clicking.
-         - Clicks Tinderbox -> Log.
+    Two-Phase XP-Drop + Chatbox Synchronized Firemaking:
+      1. Ensures the Inventory tab is open (auto-switches back if user clicked Skills/Prayer/etc.).
+      2. Locates Tinderbox dynamically via masked RGBA template matching.
+      3. Locates the OSRS XP Counter Bar (if visible), floating XP drop region(s), and Chatbox.
+      4. For each burnable log slot:
+         - Ensures Inventory tab is still open before clicking Tinderbox -> Log.
          - Phase 1 (<= 1.25s): Confirms the log slot emptied (log dropped onto the ground).
            If the slot is STILL occupied after 1.25s, the tile is blocked ("You can't light a fire here.")
            -> immediately steps to an open grass tile and retries!
-         - Phase 2 (<= 30s): Once the log is on the ground, waits STRICTLY for the Firemaking XP drop
-           (XP bar digits change OR new floating Firemaking icon `[fire] XX`). Never advances early just
-           because the slot is empty!
-         - Waits ~1 OSRS tick (0.55-0.75s) AFTER the XP drop so the character finishes stepping 1 tile
-           before lighting the next log.
+         - Phase 2 (<= 30s): Waits STRICTLY for fire confirmation (XP bar change, floating Firemaking
+           XP icon, chatbox "The fire catches and the logs begin to burn.", or Level-Up dialogue).
+         - Waits ~1 OSRS tick (0.55-0.75s) AFTER confirmation before lighting the next log.
       Returns (fires_lit, updated_last_tile_box).
     """
     global status_text
     ui_scale = get_ui_scale_fn()
     panel_left = get_panel_left_fn()
+
+    # Always switch back to Inventory tab before scanning for Tinderbox & logs!
+    if ensure_inv_open_fn is not None and not ensure_inv_open_fn():
+        status_text = "OPEN INV TAB!"
+        print("[AutoWoodcut] Could not switch back to Inventory tab before Firemaking.")
+        return 0, last_tile_box
 
     shot0 = pyautogui.screenshot()
     scr0 = cv2.cvtColor(np.array(shot0), cv2.COLOR_RGB2BGR)
@@ -894,6 +906,9 @@ def burn_inventory_logs(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_
         if not running:
             break
 
+        if ensure_inv_open_fn is not None:
+            ensure_inv_open_fn()
+
         if not _check_single_slot_occupied(detect_box, ui_scale=ui_scale):
             continue
 
@@ -941,6 +956,10 @@ def burn_inventory_logs(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_
                 if m is not None:
                     prev_icon_y = m[2]
                     break
+
+            # Ensure Inventory tab is active right before clicking Tinderbox -> Log
+            if ensure_inv_open_fn is not None:
+                ensure_inv_open_fn()
 
             # Click Tinderbox -> Click Log
             status_text = f"FIRE {fires_lit + 1}/{total_logs}"
@@ -1019,21 +1038,32 @@ def burn_inventory_logs(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_
 # Main Woodcutting + Firemaking Loop
 # ---------------------------------------------------------------------------
 
-def autowoodcut_worker(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_fn):
+def autowoodcut_worker(
+    get_slots_fn,
+    click_fn,
+    get_panel_left_fn,
+    get_ui_scale_fn,
+    is_inv_open_fn=None,
+    ensure_inv_open_fn=None,
+):
     """
     Main Woodcutting + Firemaking loop (toggled by F4):
-      1. Snapshots starting inventory:
+      1. Ensures the Inventory tab is open and snapshots starting inventory:
          - Locks the Tinderbox (`images/tinderbox.png`) and all starting non-log gear/axes.
          - Leaves empty slots AND pre-existing logs (`images/logs.png`) unlocked for firemaking.
       2. Chops nearest standing leafy tree around the player's Cyan Tile (#00FFFF) at any camera angle:
-         - Uses hard timeouts + immediate blacklist recovery so woodcutting can NEVER hang.
-      3. When inventory hits 28/28, runs XP-drop-synchronized Firemaking so every log fully lights
-         before moving to the next log.
+         - If you switch to another side-panel tab mid-run, never misreads that tab as a full inventory,
+           and automatically switches back to the Inventory tab between trees and before Firemaking.
+      3. When inventory hits 28/28, runs XP-drop + chatbox synchronized Firemaking.
       4. Seamlessly returns to chopping once logs are burned!
     """
     global running, status_text
     status_text = "STARTING"
     ui_scale = get_ui_scale_fn()
+
+    # Always make sure Inventory tab is open before initial slot/Tinderbox snapshot
+    if ensure_inv_open_fn is not None:
+        ensure_inv_open_fn()
 
     init_inv = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
     tb_match = find_tinderbox_slot(init_inv, ui_scale=ui_scale)
@@ -1072,6 +1102,12 @@ def autowoodcut_worker(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_f
             ui_scale = get_ui_scale_fn()
             panel_left = get_panel_left_fn()
 
+            # Always switch back to Inventory tab before checking fullness / starting the next tree
+            if ensure_inv_open_fn is not None and not ensure_inv_open_fn():
+                status_text = "OPEN INV TAB"
+                time.sleep(0.30)
+                continue
+
             # Check inventory fullness first
             inv_now = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
             occupied_count = sum(1 for info in inv_now.values() if info["occupied"])
@@ -1084,6 +1120,7 @@ def autowoodcut_worker(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_f
                     get_ui_scale_fn=get_ui_scale_fn,
                     locked_slots=locked_slots,
                     last_tile_box=last_tile_box,
+                    ensure_inv_open_fn=ensure_inv_open_fn,
                 )
                 just_finished_firemaking = fires_lit > 0
                 empty_tree_scans = 0
@@ -1159,6 +1196,14 @@ def autowoodcut_worker(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_f
                 if (now - chop_start) >= hard_max_cycle:
                     break
 
+                # If user temporarily switched to another side-panel tab mid-chop, don't misread
+                # Skills/Prayer/Magic icons as inventory slots (will auto-switch back between trees!)
+                if is_inv_open_fn is not None and not is_inv_open_fn():
+                    if (now - last_progress_time) >= (3.2 if gained_any_log else initial_timeout):
+                        break
+                    time.sleep(0.22)
+                    continue
+
                 inv_poll = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
                 cur_occ = sum(1 for info in inv_poll.values() if info["occupied"])
 
@@ -1214,7 +1259,14 @@ def autowoodcut_worker(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_f
     print("[AutoWoodcut] Stopped.")
 
 
-def toggle_autowoodcut(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_fn):
+def toggle_autowoodcut(
+    get_slots_fn,
+    click_fn,
+    get_panel_left_fn,
+    get_ui_scale_fn,
+    is_inv_open_fn=None,
+    ensure_inv_open_fn=None,
+):
     """Start or stop the F4 auto-woodcutting + firemaking worker thread."""
     global running, worker_thread, status_text
     if not running:
@@ -1222,7 +1274,7 @@ def toggle_autowoodcut(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_f
         status_text = "STARTING"
         worker_thread = threading.Thread(
             target=autowoodcut_worker,
-            args=(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_fn),
+            args=(get_slots_fn, click_fn, get_panel_left_fn, get_ui_scale_fn, is_inv_open_fn, ensure_inv_open_fn),
             daemon=True,
         )
         worker_thread.start()

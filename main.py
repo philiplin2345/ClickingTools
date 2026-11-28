@@ -3074,6 +3074,36 @@ def _get_panel_left_x():
     return 1400
 
 
+def _is_inventory_tab_open():
+    """Return True if the OSRS Inventory tab stone is currently selected (crimson highlight)."""
+    tag_box = clicking_areas.get("inventory_tag")
+    if not (isinstance(tag_box, tuple) and len(tag_box) == 4):
+        return True
+    pad_x = max(5, int(round(8 * ui_scale)))
+    ux1 = max(0, tag_box[0] - pad_x - 2)
+    uy1 = max(0, tag_box[1] - 2)
+    ux2 = tag_box[2] + pad_x + 2
+    uy2 = tag_box[3] + 2
+    shot = pyautogui.screenshot(region=(ux1, uy1, max(4, ux2 - ux1), max(4, uy2 - uy1)))
+    bgr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+    return _is_inventory_tab_selected_in_bgr(bgr, ux1, uy1)
+
+
+def _ensure_inventory_tab_open(max_retries=2):
+    """If another side-panel tab is open, click the Inventory tab stone and verify it opened."""
+    if _is_inventory_tab_open():
+        return True
+    tag_box = clicking_areas.get("inventory_tag")
+    if not (isinstance(tag_box, tuple) and len(tag_box) == 4):
+        return False
+    for _ in range(max_retries):
+        fast_click_spot(tag_box)
+        time.sleep(random.uniform(0.14, 0.22))
+        if _is_inventory_tab_open():
+            return True
+    return _is_inventory_tab_open()
+
+
 def on_f4_press(e):
     """F4: Toggle Auto-Woodcut + Firemaking (chops nearest trees, then burns full inventory with Tinderbox)."""
     if e.event_type == keyboard.KEY_DOWN:
@@ -3082,6 +3112,8 @@ def on_f4_press(e):
             click_fn=fast_click_spot,
             get_panel_left_fn=_get_panel_left_x,
             get_ui_scale_fn=lambda: ui_scale,
+            is_inv_open_fn=_is_inventory_tab_open,
+            ensure_inv_open_fn=_ensure_inventory_tab_open,
         )
 
 
