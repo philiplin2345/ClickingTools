@@ -1,3 +1,5 @@
+from collections import deque
+import math
 import os
 import random
 import threading
@@ -9,6 +11,46 @@ import pyautogui
 running = False
 worker_thread = None
 status_text = "OFF"
+
+# Woodcutting + Firemaking mode:
+#   "auto"   -> Chop nearest standing trees & use longest straight-line firemaking runway
+#   "marked" -> Chop trees nearest to Green (#00FF00) marked tiles, start Firemaking on Red (#FF0000)
+#               marked tiles, and walk back to the Green tiles after Firemaking!
+mode = "auto"
+
+
+def compute_chop_timeout_90(log_intervals, confidence=0.90, roll_sec=2.4, prior_mean=5.5, prior_weight=3):
+    """
+    Compute an adaptive per-log woodcutting timeout based on the exact OSRS 4-tick (2.4s)
+    geometric chop-roll model such that P(at least 1 log chopped within timeout) >= `confidence` (90%):
+
+      1. Bayesian-smoothed mean inter-log duration:
+           mean_sec = (prior_weight * prior_mean + sum(log_intervals)) / (prior_weight + len(log_intervals))
+      2. Estimated per-4-tick success probability:
+           p_roll = clip(roll_sec / mean_sec, 0.06, 0.92)
+      3. Exact rolls needed for 90% cumulative probability:
+           1 - (1 - p_roll)^k = confidence  =>  k = ln(1 - confidence) / ln(1 - p_roll)
+      4. Timeout in seconds (+ 1 OSRS tick 0.6s tick-alignment buffer):
+           timeout = clip(k * roll_sec + 0.6, 4.8, 45.0)
+
+    Automatically adapts to any Woodcutting level, axe tier, and tree type (Normal/Oak/Willow/Yew/Magic)!
+    Returns (timeout_sec, mean_sec, p_roll).
+    """
+    n = len(log_intervals)
+    mean_sec = (prior_weight * float(prior_mean) + float(sum(log_intervals))) / float(prior_weight + n)
+    p_roll = max(0.06, min(0.92, float(roll_sec) / max(1.2, mean_sec)))
+    k_rolls = math.log(1.0 - float(confidence)) / math.log(1.0 - p_roll)
+    timeout_sec = max(4.8, min(45.0, k_rolls * float(roll_sec) + 0.6))
+    return timeout_sec, mean_sec, p_roll
+
+
+def toggle_mode():
+    """Toggle Woodcut+FM mode between 'auto' and 'marked' (Green trees + Red fire start tiles)."""
+    global mode
+    mode = "marked" if mode == "auto" else "auto"
+    label = "MARKED (Green trees -> Red fire starts -> Return)" if mode == "marked" else "AUTO (Nearest trees + Best fireline)"
+    print(f"[AutoWoodcut] Mode switched to: {label}")
+    return mode
 
 TINDERBOX_TEMPLATE_PATH = os.path.join("images", "tinderbox.png")
 LOGS_TEMPLATE_PATH = os.path.join("images", "logs.png")
@@ -833,17 +875,26 @@ def detect_standing_trees(screen_bgr, tile_box, panel_left=1400, blacklist=None)
     return trees
 
 
+def _flame_pixel_mask(bgr_img):
+    """
+    Return boolean mask of active OSRS fire flame pixels (bright orange-red-gold flames).
+    Strictly requires H in [4..27] AND R > G + 10 so vivid yellow-green grass (H~33, G>R) NEVER false-triggers!
+    """
+    hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    g = bgr_img[:, :, 1].astype(np.int16)
+    r = bgr_img[:, :, 2].astype(np.int16)
+    return (H >= 4) & (H <= 27) & (S >= 145) & (V >= 140) & ((r - g) >= 10)
+
+
 def _tile_has_active_fire(screen_bgr, tile_box):
-    """Return True if bright orange/yellow fire flames are visible inside the player's current tile."""
+    """Return True if bright orange/gold fire flames are visible inside the player's current tile."""
     sh, sw = screen_bgr.shape[:2]
     tx1, ty1, tx2, ty2 = tile_box
     sub = screen_bgr[max(0, ty1):min(sh, ty2), max(0, tx1):min(sw, tx2)]
     if sub.size == 0:
         return False
-    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    flame = (H >= 4) & (H <= 34) & (S >= 140) & (V >= 140)
-    return int(np.count_nonzero(flame)) >= 22
+    return int(np.count_nonzero(_flame_pixel_mask(sub))) >= 18
 
 
 def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=False, exclude_boxes=None):
@@ -875,7 +926,7 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
     walkable = ((grass_ground | dirt_ground) & (~water_mask)).astype(np.uint8)
 
     # Active fire flames mask (dilated so we never click on or adjacent to a burning fire!)
-    flame_mask = ((H >= 4) & (H <= 34) & (S >= 140) & (V >= 140)).astype(np.uint8)
+    flame_mask = _flame_pixel_mask(screen_bgr).astype(np.uint8)
     flame_dil = cv2.dilate(flame_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33)))
 
     # Exclude actual standing trees detected on screen (avoids falsely excluding smooth shaded grass!)
@@ -964,15 +1015,495 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
     return best_box if best_box is not None else fallback_box
 
 
-def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_label=""):
+def detect_compass_west_vec(screen_bgr, panel_left=1400):
     """
-    Move the character onto a verified fire-free, tree-free walkable tile.
-    Handles stray 'Use Tinderbox ->' cursor state (if click 1 cancels 'Use Tinderbox' without walking,
-    immediately re-clicks the same clear tile once before trying another direction).
+    Locate the OSRS Compass orb (top-right, immediately left of the minimap) and read its Red/Blue
+    needle orientation to return the 2D screen unit vector for TRUE WORLD WEST — the direction OSRS
+    automatically steps the player after lighting every fire!
+
+    Returns (wx, wy, compass_center). Falls back to (-1.0, 0.0, None) (standard North-up camera).
+    """
+    sh, sw = screen_bgr.shape[:2]
+    rx1 = max(0, int(panel_left) + 30)
+    rx2 = min(sw, int(panel_left) + 270)
+    ry1, ry2 = 5, min(sh, 100)
+    if rx2 <= rx1 + 20 or ry2 <= ry1 + 20:
+        return -1.0, 0.0, None
+
+    roi = screen_bgr[ry1:ry2, rx1:rx2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    blue_m = ((H >= 105) & (H <= 132) & (S >= 120) & (V >= 70)).astype(np.uint8)
+    red_m = (((H <= 10) | (H >= 168)) & (S >= 130) & (V >= 90)).astype(np.uint8)
+
+    nb, _, sb, cb = cv2.connectedComponentsWithStats(blue_m)
+    nr, _, sr, cr = cv2.connectedComponentsWithStats(red_m)
+    best = None
+    for ib in range(1, nb):
+        if not (3 <= sb[ib, cv2.CC_STAT_AREA] <= 95):
+            continue
+        bx, by = cb[ib]
+        for ir in range(1, nr):
+            if not (4 <= sr[ir, cv2.CC_STAT_AREA] <= 120):
+                continue
+            rx, ry = cr[ir]
+            d = float(np.hypot(rx - bx, ry - by))
+            if 5.0 <= d <= 24.0:
+                if best is None or d < best[0]:
+                    best = (d, (rx1 + bx, ry1 + by), (rx1 + rx, ry1 + ry))
+
+    if best is None:
+        return -1.0, 0.0, None
+
+    d, (bx, by), (rx, ry) = best
+    # On the OSRS compass orb, the RED tip points True World North (towards 'N') and BLUE points South.
+    # Correct for the ~10 deg clockwise sprite centroid asymmetry of the tiny red/blue needle.
+    raw_nx, raw_ny = (rx - bx) / d, (ry - by) / d
+    ang = float(np.arctan2(raw_ny, raw_nx)) + np.deg2rad(10.0)
+    nx, ny = float(np.cos(ang)), float(np.sin(ang))
+    # True World West = 90 deg counter-clockwise from North on screen (x-right, y-down): (ny, -nx)
+    wx, wy = ny, -nx
+    center = (int(round((bx + rx) / 2.0)), int(round((by + ry) / 2.0)))
+    return float(wx), float(wy), center
+
+
+def find_best_fireline_start_tile(screen_bgr, tile_box, panel_left=1400, exclude_boxes=None, max_runway=12):
+    """
+    Scan walkable tiles on screen and raycast along the OSRS Firemaking step direction (True World West,
+    derived live from the compass orb) to find the starting tile with the LONGEST unobstructed straight-line
+    runway (avoiding active fires, standing trees, tree stumps, water, and UI).
+
+    Returns (best_click_box, best_runway_len, cur_tile_runway_len, west_vec).
+    """
+    sh, sw = screen_bgr.shape[:2]
+    tx1, ty1, tx2, ty2 = tile_box
+    pcx = (tx1 + tx2) / 2.0
+    pcy = (ty1 + ty2) / 2.0
+    tw = max(24, tx2 - tx1)
+    th = max(24, ty2 - ty1)
+
+    wx, wy, _ = detect_compass_west_vec(screen_bgr, panel_left=panel_left)
+
+    hsv = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+    lap_abs = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+    vp_mask = _build_viewport_ui_mask(sh, sw, panel_left, tile_box=None)
+
+    # Walkable ground: all grass biomes + dirt paths, excluding blue water/rivers
+    grass_ground = (H >= 22) & (H <= 56) & (S >= 50) & (S <= 215) & (V >= 55) & (V <= 205)
+    dirt_ground = (H >= 10) & (H <= 34) & (S >= 25) & (S <= 125) & (V >= 75) & (V <= 195)
+    water_mask = (H >= 85) & (H <= 135) & (S >= 25)
+    walkable = ((grass_ground | dirt_ground) & (~water_mask)).astype(np.uint8)
+
+    # Active fire flames (dilated so runway never touches a burning fire)
+    flame_mask = _flame_pixel_mask(screen_bgr).astype(np.uint8)
+    flame_dil = cv2.dilate(flame_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33)))
+
+    # Tree stumps / warm orange-brown obstacles
+    stump_mask = ((H >= 10) & (H <= 26) & (S >= 115) & (V >= 55) & (V <= 145)).astype(np.uint8)
+    stump_dil = cv2.dilate(stump_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+
+    # Standing tree circles
+    detected_trees = detect_standing_trees(screen_bgr, tile_box, panel_left=panel_left)
+    tree_block = np.zeros((sh, sw), dtype=np.uint8)
+    for t in detected_trees:
+        tcx, tcy = t["center"]
+        trad = max(22, int(round(t["radius"] + 16)))
+        cv2.circle(tree_block, (tcx, tcy), trad, 255, -1)
+
+    walkable = cv2.bitwise_and(walkable, (vp_mask > 0).astype(np.uint8))
+    walkable[flame_dil > 0] = 0
+    walkable[stump_dil > 0] = 0
+    walkable[tree_block > 0] = 0
+
+    half_w = max(12, int(round(tw * 0.34)))
+    half_h = max(12, int(round(th * 0.34)))
+
+    def _tile_clear(cx, cy, min_frac=0.62):
+        x1, y1, x2, y2 = cx - half_w, cy - half_h, cx + half_w, cy + half_h
+        if x1 < 35 or y1 < 35 or x2 > panel_left - 25 or y2 > sh - 35:
+            return False
+        if vp_mask[cy, cx] == 0:
+            return False
+        if (
+            np.any(flame_dil[y1:y2, x1:x2] > 0)
+            or np.any(tree_block[y1:y2, x1:x2] > 0)
+            or np.any(stump_dil[y1:y2, x1:x2] > 0)
+            or np.any(water_mask[y1:y2, x1:x2])
+        ):
+            return False
+        # Allow decorative tall-grass tufts (lap ~ 15..24) while rejecting fences/walls/bushes (> 28)
+        if float(lap_abs[y1:y2, x1:x2].mean()) > 28.0:
+            return False
+        return float(np.mean(walkable[y1:y2, x1:x2] > 0)) >= min_frac
+
+    def _measure_runway(cx, cy, is_cur=False):
+        if is_cur:
+            if _tile_has_active_fire(screen_bgr, tile_box):
+                return 0
+            runway = 1
+        else:
+            if not _tile_clear(cx, cy, min_frac=0.72):
+                return 0
+            runway = 1
+        for k in range(1, max_runway):
+            px = int(round(cx + k * wx * tw))
+            py = int(round(cy + k * wy * th))
+            if not _tile_clear(px, py, min_frac=0.60):
+                break
+            runway += 1
+        return runway
+
+    cur_runway = _measure_runway(int(round(pcx)), int(round(pcy)), is_cur=True)
+
+    best_box = None
+    best_runway = 0
+    best_score = -999.0
+    ch = max(7, int(round(tw * 0.14)))
+    cv_h = max(7, int(round(th * 0.14)))
+
+    for dx in range(-5, 6):
+        for dy in range(-4, 5):
+            if dx == 0 and dy == 0:
+                continue
+            dist_t = float(np.hypot(dx, dy))
+            if dist_t < 1.2 or dist_t > 6.5:
+                continue
+            cx = int(round(pcx + dx * tw))
+            cy = int(round(pcy + dy * th))
+            if exclude_boxes and any(
+                np.hypot(cx - ((eb[0] + eb[2]) / 2.0), cy - ((eb[1] + eb[3]) / 2.0)) < max(30.0, 0.8 * min(tw, th))
+                for eb in exclude_boxes
+            ):
+                continue
+            rw = _measure_runway(cx, cy, is_cur=False)
+            if rw <= 0:
+                continue
+            # Strongly favor longest straight-line fire runway; break ties by closer walking distance
+            score = rw - 0.14 * dist_t
+            if score > best_score:
+                best_score = score
+                best_runway = rw
+                best_box = (
+                    max(0, cx - ch),
+                    max(0, cy - cv_h),
+                    min(sw - 1, cx + ch),
+                    min(sh - 1, cy + cv_h),
+                )
+
+    return best_box, best_runway, cur_runway, (wx, wy)
+
+
+def detect_marked_tiles(screen_bgr, color, panel_left=1400):
+    """
+    Detect individual RuneLite Ground Marker tiles of `color` ('green' = #00FF00 or 'red' = #FF0000)
+    in the 3D game viewport.
+    Uses contour hierarchy (RETR_CCOMP) to split adjacent touching markers (e.g. 3 stacked Red tiles)
+    into separate individual tile centers & click boxes!
+    Returns list of dicts sorted top-to-bottom, left-to-right:
+      {"center": (cx, cy), "box": (x1, y1, x2, y2), "click_box": (cx1, cy1, cx2, cy2), "area": float}
+    """
+    sh, sw = screen_bgr.shape[:2]
+    b = screen_bgr[:, :, 0].astype(np.int16)
+    g = screen_bgr[:, :, 1].astype(np.int16)
+    r = screen_bgr[:, :, 2].astype(np.int16)
+
+    if color == "green":
+        mask = ((g >= 175) & (r <= 85) & (b <= 85) & ((g - r) >= 100) & ((g - b) >= 100)).astype(np.uint8) * 255
+    else:
+        mask = ((r >= 175) & (g <= 85) & (b <= 85) & ((r - g) >= 100) & ((r - b) >= 100)).astype(np.uint8) * 255
+
+    vp = _build_viewport_ui_mask(sh, sw, panel_left, tile_box=None)
+    # Exclude top XP counter bar (which has small red/green skill bars at y < 70)
+    vp[:70, :] = 0
+    mask = cv2.bitwise_and(mask, vp)
+
+    # Close tiny 1px border gaps without filling hollow tile interiors
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    cnts, hier = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    tiles = []
+    if hier is not None:
+        hier = hier[0]
+        for i, c in enumerate(cnts):
+            if hier[i][3] == -1:
+                continue
+            area = cv2.contourArea(c)
+            if 150 <= area <= 18000:
+                x, y, bw, bh = cv2.boundingRect(c)
+                if bw >= 12 and bh >= 12:
+                    M = cv2.moments(c)
+                    cx = int(round(M["m10"] / M["m00"])) if M["m00"] > 0 else x + bw // 2
+                    cy = int(round(M["m01"] / M["m00"])) if M["m00"] > 0 else y + bh // 2
+                    hw = max(5, min(14, bw // 4))
+                    hh = max(5, min(14, bh // 4))
+                    tiles.append(
+                        {
+                            "center": (cx, cy),
+                            "box": (int(x), int(y), int(x + bw), int(y + bh)),
+                            "click_box": (
+                                max(0, cx - hw),
+                                max(0, cy - hh),
+                                min(sw - 1, cx + hw),
+                                min(sh - 1, cy + hh),
+                            ),
+                            "area": float(area),
+                        }
+                    )
+
+    # Fallback if a tile border was partially occluded by the player or a tree canopy
+    if not tiles:
+        closed2 = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        num, _, stats, cents = cv2.connectedComponentsWithStats(closed2)
+        for i in range(1, num):
+            x, y, bw, bh, area = stats[i]
+            if bw >= 18 and bh >= 18 and area >= 100:
+                cx, cy = int(round(cents[i][0])), int(round(cents[i][1]))
+                tiles.append(
+                    {
+                        "center": (cx, cy),
+                        "box": (int(x), int(y), int(x + bw), int(y + bh)),
+                        "click_box": (
+                            max(0, cx - 8),
+                            max(0, cy - 8),
+                            min(sw - 1, cx + 8),
+                            min(sh - 1, cy + 8),
+                        ),
+                        "area": float(area),
+                    }
+                )
+
+    tiles.sort(key=lambda t: (t["center"][1], t["center"][0]))
+    return tiles
+
+
+def select_trees_near_green_tiles(trees, green_tiles, tile_box, max_green_dist_tiles=3.8):
+    """
+    In MARKED mode, filter & rank standing trees by distance to the nearest marked Green (#00FF00) tile
+    (tie-breaking by distance to the player).
+    Returns list of tree dicts (only trees within `max_green_dist_tiles` of a Green marker).
+    """
+    if not trees or not green_tiles:
+        return []
+    tw = max(24, tile_box[2] - tile_box[0])
+    th = max(24, tile_box[3] - tile_box[1])
+
+    ranked = []
+    for tr in trees:
+        tcx, tcy = tr["center"]
+        min_g = min(
+            float(np.hypot((tcx - g["center"][0]) / tw, (tcy - g["center"][1]) / th))
+            for g in green_tiles
+        )
+        if min_g <= max_green_dist_tiles:
+            tr_copy = dict(tr)
+            tr_copy["dist_green"] = min_g
+            ranked.append((min_g, tr["dist_tiles"], tr_copy))
+
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [item[2] for item in ranked]
+
+
+def _wait_until_player_stops(tile_box, sw, sh, max_walk_wait=6.5, no_move_abort=0.90):
+    """
+    Monitor 3D ground scroll around the player's cyan tile after a walk click.
+    Returns True if the character visibly walked (and then came to a stop), False if no motion occurred.
+    """
+    prev_bg = _capture_player_surround_gray(tile_box, sw, sh)
+    moved = False
+    start = time.time()
+    stopped_since = None
+    time.sleep(0.28)
+    while running and (time.time() - start) < max_walk_wait:
+        cur_bg = _capture_player_surround_gray(tile_box, sw, sh)
+        if prev_bg is not None and cur_bg is not None and cur_bg.shape == prev_bg.shape:
+            motion = float(np.mean(np.abs(cur_bg.astype(np.float32) - prev_bg.astype(np.float32))))
+            if motion >= 2.4:
+                moved = True
+                stopped_since = None
+            elif moved and motion < 1.8:
+                if stopped_since is None:
+                    stopped_since = time.time()
+                elif (time.time() - stopped_since) >= 0.38:
+                    return True
+            elif not moved and (time.time() - start) >= no_move_abort:
+                return False
+        prev_bg = cur_bg
+        time.sleep(0.14)
+    return moved
+
+
+def _walk_click_and_verify(click_fn, target_box, tile_box, sw, sh, max_walk_wait=6.5):
+    """
+    Click a walkable destination tile and verify movement (re-clicking once if click 1 only cancelled
+    a stray 'Use Tinderbox ->' cursor state). Returns True if player walked (or was already there).
+    """
+    for attempt in range(2):
+        if not running:
+            return False
+        click_fn(target_box)
+        if _wait_until_player_stops(tile_box, sw, sh, max_walk_wait=max_walk_wait, no_move_abort=0.85):
+            return True
+    return False
+
+
+def _pick_step_tile_along_direction(screen_bgr, tile_box, panel_left, dir_x, dir_y, step_tiles=5.2):
+    """
+    Pick a clear walkable ground tile approximately `step_tiles` away along unit vector `(dir_x, dir_y)`
+    (clamped safely inside the 3D game viewport, avoiding water, active fires, and trees).
+    Used to walk back East/Home toward Green tiles after Firemaking moves the player far West!
+    """
+    sh, sw = screen_bgr.shape[:2]
+    tx1, ty1, tx2, ty2 = tile_box
+    pcx, pcy = (tx1 + tx2) / 2.0, (ty1 + ty2) / 2.0
+    tw, th = max(24, tx2 - tx1), max(24, ty2 - ty1)
+
+    norm = float(np.hypot(dir_x, dir_y))
+    if norm < 1e-3:
+        return None, (0.0, 0.0)
+    ux, uy = dir_x / norm, dir_y / norm
+    base_ang = float(np.arctan2(uy, ux))
+
+    hsv = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    vp_mask = _build_viewport_ui_mask(sh, sw, panel_left, tile_box=None)
+    water_mask = (H >= 85) & (H <= 135) & (S >= 25)
+    flame_mask = _flame_pixel_mask(screen_bgr)
+
+    ch = max(8, int(round(tw * 0.16)))
+    cv_h = max(8, int(round(th * 0.16)))
+
+    for dist_try in (step_tiles, 4.2, 3.2, 2.2):
+        for deg_off in (0.0, 18.0, -18.0, 35.0, -35.0):
+            ang = base_ang + np.deg2rad(deg_off)
+            dx_t = dist_try * float(np.cos(ang))
+            dy_t = dist_try * float(np.sin(ang))
+            cx = int(round(pcx + dx_t * tw))
+            cy = int(round(pcy + dy_t * th))
+            if cx < 45 or cy < 45 or cx > panel_left - 35 or cy > sh - 45:
+                continue
+            if vp_mask[cy, cx] == 0:
+                continue
+            y1, y2 = max(0, cy - 16), min(sh, cy + 16)
+            x1, x2 = max(0, cx - 16), min(sw, cx + 16)
+            if np.any(water_mask[y1:y2, x1:x2]) or np.any(flame_mask[y1:y2, x1:x2]):
+                continue
+            return (
+                max(0, cx - ch),
+                max(0, cy - cv_h),
+                min(sw - 1, cx + ch),
+                min(sh - 1, cy + cv_h),
+            ), (dx_t, dy_t)
+    return None, (0.0, 0.0)
+
+
+def _return_to_green_tiles(click_fn, panel_left, last_tile_box, net_offset_tiles, green_to_red_tiles=None):
+    """
+    After Firemaking in MARKED mode (which walks the character far West!), navigate the player back
+    to the marked Green (#00FF00) tiles:
+      1. If any Green tile is visible on screen -> click directly onto the nearest Green tile!
+      2. If Green tiles scrolled off-screen -> walk back in ~5-tile hops along the exact reverse of
+         our tracked displacement `(-net_offset_tiles)` (or Red->Green vector / True World East)
+         until Green tiles reappear on screen, then click straight onto them!
     Returns updated `last_tile_box`.
     """
     global status_text
-    status_text = "MOVE CLEAR TILE"
+    status_text = "RETURN GREEN"
+    rem_x = float(net_offset_tiles[0])
+    rem_y = float(net_offset_tiles[1])
+
+    for hop in range(8):
+        if not running:
+            break
+        shot = pyautogui.screenshot()
+        scr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+        sh, sw = scr.shape[:2]
+        tile_box, found_fresh = _get_player_tile_with_fallback(scr, panel_left, last_tile_box)
+        if found_fresh:
+            last_tile_box = tile_box
+
+        tw = max(24, tile_box[2] - tile_box[0])
+        th = max(24, tile_box[3] - tile_box[1])
+        pcx = (tile_box[0] + tile_box[2]) / 2.0
+        pcy = (tile_box[1] + tile_box[3]) / 2.0
+
+        greens = detect_marked_tiles(scr, "green", panel_left=panel_left)
+        if greens:
+            # Pick nearest Green tile
+            nearest_g = min(
+                greens,
+                key=lambda g: float(np.hypot((g["center"][0] - pcx) / tw, (g["center"][1] - pcy) / th)),
+            )
+            dist_g = float(np.hypot((nearest_g["center"][0] - pcx) / tw, (nearest_g["center"][1] - pcy) / th))
+            if dist_g <= 2.4:
+                print(f"[AutoWoodcut] Back at Green tiles! (dist={dist_g:.1f}t)")
+                return last_tile_box
+            print(f"[AutoWoodcut] Green tile visible at {nearest_g['center']} (dist={dist_g:.1f}t) -> walking back to Green tile.")
+            _walk_click_and_verify(click_fn, nearest_g["click_box"], tile_box, sw, sh, max_walk_wait=7.0)
+            shot2 = pyautogui.screenshot()
+            scr2 = cv2.cvtColor(np.array(shot2), cv2.COLOR_RGB2BGR)
+            t2, f2 = _get_player_tile_with_fallback(scr2, panel_left, last_tile_box)
+            if f2:
+                last_tile_box = t2
+            return last_tile_box
+
+        # Green tiles are currently off-screen -> determine best return direction!
+        wx, wy, _ = detect_compass_west_vec(scr, panel_left=panel_left)
+        reds = detect_marked_tiles(scr, "red", panel_left=panel_left)
+        if reds and green_to_red_tiles is not None and np.hypot(*green_to_red_tiles) >= 1.5:
+            # Red tiles ARE visible -> walk along the exact inverse of (Green -> Red)
+            dir_x, dir_y = -green_to_red_tiles[0], -green_to_red_tiles[1]
+            dir_lbl = "Red->Green"
+        elif np.hypot(rem_x, rem_y) >= 2.0:
+            dir_x, dir_y = -rem_x, -rem_y
+            dir_lbl = f"reverse_offset({dir_x:+.1f},{dir_y:+.1f})"
+        else:
+            # Default: True World East (exact opposite of firemaking West drift!)
+            dir_x, dir_y = -wx, -wy
+            dir_lbl = f"East({dir_x:+.2f},{dir_y:+.2f})"
+
+        step_box, (sdx, sdy) = _pick_step_tile_along_direction(scr, tile_box, panel_left, dir_x, dir_y, step_tiles=5.2)
+        if step_box is None:
+            step_box = find_open_grass_tile(scr, tile_box, panel_left=panel_left, prefer_east=True)
+            sdx, sdy = (-wx * 3.0, -wy * 3.0)
+        if step_box is None:
+            print("[AutoWoodcut] Return-to-Green could not find walkable return step.")
+            break
+
+        print(f"[AutoWoodcut] Green tiles off-screen (hop {hop + 1}) -> walking {dir_lbl} via {step_box}")
+        moved = _walk_click_and_verify(click_fn, step_box, tile_box, sw, sh, max_walk_wait=5.5)
+        if moved:
+            rem_x += sdx
+            rem_y += sdy
+        else:
+            # If blocked along exact direction, nudge slightly East
+            rem_x, rem_y = wx * 5.0, wy * 5.0
+
+    return last_tile_box
+
+
+def _move_off_blocked_fire_tile(
+    click_fn,
+    panel_left,
+    last_tile_box,
+    reason_label="",
+    prefer_long_fireline=True,
+    prefer_red_tiles=False,
+    used_red_centers=None,
+    net_offset_tiles=None,
+):
+    """
+    Move the character onto the best unobstructed fire start tile:
+      - In MARKED mode (`prefer_red_tiles=True`): prioritizes any visible fire-free Red (#FF0000)
+        marked tile first (cycling through all marked red tiles R1, R2, R3...), then falls back to
+        `find_best_fireline_start_tile` / `find_open_grass_tile` if Red tiles are off-screen or occupied!
+      - In AUTO mode: picks the longest straight-line firemaking runway along True World West.
+    Handles stray 'Use Tinderbox ->' cursor state automatically.
+    Returns updated `last_tile_box`.
+    """
+    global status_text
+    status_text = "MOVE RED TILE" if prefer_red_tiles else "MOVE CLEAR TILE"
     tried_boxes = []
 
     for move_try in range(3):
@@ -985,46 +1516,74 @@ def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_labe
         if found_fresh:
             last_tile_box = tile_box
 
-        # On try 1, if try 0 didn't move (could have cancelled a stray 'Use Tinderbox' cursor!),
-        # re-click the SAME clear box once; on try 2, pick a fresh direction via exclude_boxes.
+        tw = max(24, tile_box[2] - tile_box[0])
+        th = max(24, tile_box[3] - tile_box[1])
+        pcx = (tile_box[0] + tile_box[2]) / 2.0
+        pcy = (tile_box[1] + tile_box[3]) / 2.0
+
+        runway_info = ""
+        picked_red_center = None
         if move_try == 1 and tried_boxes:
             clear_box = tried_boxes[-1]
         else:
-            clear_box = find_open_grass_tile(
-                scr, tile_box, panel_left=panel_left, prefer_east=False, exclude_boxes=tried_boxes
-            )
+            clear_box = None
+            if prefer_red_tiles:
+                reds = detect_marked_tiles(scr, "red", panel_left=panel_left)
+                avail_reds = []
+                for rt in reds:
+                    rcx, rcy = rt["center"]
+                    # Skip red tile if player is already standing on it or if it has an active fire
+                    if np.hypot((rcx - pcx) / tw, (rcy - pcy) / th) <= 0.75:
+                        continue
+                    if _tile_has_active_fire(scr, rt["box"]):
+                        continue
+                    if used_red_centers and any(np.hypot(rcx - ux, rcy - uy) < 22 for ux, uy in used_red_centers):
+                        continue
+                    if any(
+                        np.hypot(rcx - ((eb[0] + eb[2]) / 2.0), rcy - ((eb[1] + eb[3]) / 2.0)) < 22
+                        for eb in tried_boxes
+                    ):
+                        continue
+                    avail_reds.append(rt)
+                if avail_reds:
+                    chosen_r = avail_reds[0]
+                    clear_box = chosen_r["click_box"]
+                    picked_red_center = chosen_r["center"]
+                    runway_info = f" (RED tile {picked_red_center}, {len(avail_reds)} avail)"
+                    status_text = "WALK RED TILE"
+
+            if clear_box is None and prefer_long_fireline:
+                fl_box, fl_rw, _, fl_west = find_best_fireline_start_tile(
+                    scr, tile_box, panel_left=panel_left, exclude_boxes=tried_boxes
+                )
+                if fl_box is not None:
+                    clear_box = fl_box
+                    runway_info = f" (runway={fl_rw}t, west=({fl_west[0]:+.2f},{fl_west[1]:+.2f}))"
+            if clear_box is None:
+                clear_box = find_open_grass_tile(
+                    scr, tile_box, panel_left=panel_left, prefer_east=False, exclude_boxes=tried_boxes
+                )
             if clear_box is None:
                 time.sleep(random.uniform(0.35, 0.50))
                 continue
             tried_boxes.append(clear_box)
 
-        prev_bg = _capture_player_surround_gray(tile_box, sw, sh)
-        print(f"[AutoWoodcut] {reason_label} -> moving to clear tile {clear_box} (try {move_try + 1})")
-        click_fn(clear_box)
+        dest_cx = (clear_box[0] + clear_box[2]) / 2.0
+        dest_cy = (clear_box[1] + clear_box[3]) / 2.0
+        step_dx_t = (dest_cx - pcx) / tw
+        step_dy_t = (dest_cy - pcy) / th
+        walk_cap = 7.5 if picked_red_center is not None else 3.8
 
-        # Verify the character actually started moving & then settled on the new tile
-        moved = False
-        move_start = time.time()
-        stopped_since = None
-        time.sleep(0.28)
-        while running and (time.time() - move_start) < 2.4:
-            cur_bg = _capture_player_surround_gray(tile_box, sw, sh)
-            if prev_bg is not None and cur_bg is not None and cur_bg.shape == prev_bg.shape:
-                motion = float(np.mean(np.abs(cur_bg.astype(np.float32) - prev_bg.astype(np.float32))))
-                if motion >= 2.5:
-                    moved = True
-                    stopped_since = None
-                elif moved and motion < 1.8:
-                    if stopped_since is None:
-                        stopped_since = time.time()
-                    elif (time.time() - stopped_since) >= 0.35:
-                        break
-                elif not moved and (time.time() - move_start) >= 0.75:
-                    break
-            prev_bg = cur_bg
-            time.sleep(0.14)
+        print(f"[AutoWoodcut] {reason_label} -> moving to {clear_box}{runway_info} (try {move_try + 1})")
+        click_fn(clear_box)
+        moved = _wait_until_player_stops(tile_box, sw, sh, max_walk_wait=walk_cap, no_move_abort=0.80)
 
         if moved:
+            if net_offset_tiles is not None:
+                net_offset_tiles[0] += step_dx_t
+                net_offset_tiles[1] += step_dy_t
+            if picked_red_center is not None and used_red_centers is not None:
+                used_red_centers.append(picked_red_center)
             shot2 = pyautogui.screenshot()
             scr2 = cv2.cvtColor(np.array(shot2), cv2.COLOR_RGB2BGR)
             new_tile, fresh2 = _get_player_tile_with_fallback(scr2, panel_left, last_tile_box)
@@ -1292,6 +1851,70 @@ def burn_inventory_logs(
     fires_lit = 0
     consecutive_fails = 0
     total_logs = len(log_slots)
+    is_marked_mode = (mode == "marked")
+    used_red_centers = []
+    net_offset_tiles = [0.0, 0.0]
+    green_to_red_tiles = None
+
+    init_tile, found_fresh0 = _get_player_tile_with_fallback(scr0, panel_left, last_tile_box)
+    if found_fresh0:
+        last_tile_box = init_tile
+
+    wx0, wy0, _ = detect_compass_west_vec(scr0, panel_left=panel_left)
+
+    # In MARKED mode, record relative (Green -> Red) offset before walking to Red fire start tiles!
+    if is_marked_mode:
+        tw0 = max(24, init_tile[2] - init_tile[0])
+        th0 = max(24, init_tile[3] - init_tile[1])
+        greens0 = detect_marked_tiles(scr0, "green", panel_left=panel_left)
+        reds0 = detect_marked_tiles(scr0, "red", panel_left=panel_left)
+        if greens0 and reds0:
+            gx_mean = float(np.mean([g["center"][0] for g in greens0]))
+            gy_mean = float(np.mean([g["center"][1] for g in greens0]))
+            rx_mean = float(np.mean([r["center"][0] for r in reds0]))
+            ry_mean = float(np.mean([r["center"][1] for r in reds0]))
+            green_to_red_tiles = ((rx_mean - gx_mean) / tw0, (ry_mean - gy_mean) / th0)
+
+        if reds0:
+            last_tile_box = _move_off_blocked_fire_tile(
+                click_fn=click_fn,
+                panel_left=panel_left,
+                last_tile_box=last_tile_box,
+                reason_label="MARKED mode -> starting Firemaking on Red tile",
+                prefer_long_fireline=True,
+                prefer_red_tiles=True,
+                used_red_centers=used_red_centers,
+                net_offset_tiles=net_offset_tiles,
+            )
+        else:
+            fl_box0, fl_rw0, cur_rw0, fl_west0 = find_best_fireline_start_tile(scr0, init_tile, panel_left=panel_left)
+            if fl_box0 is not None and (cur_rw0 == 0 or (cur_rw0 < 4 and fl_rw0 >= cur_rw0 + 2)):
+                last_tile_box = _move_off_blocked_fire_tile(
+                    click_fn=click_fn,
+                    panel_left=panel_left,
+                    last_tile_box=last_tile_box,
+                    reason_label=f"No Red tiles visible -> best fireline (cur={cur_rw0}t -> best={fl_rw0}t)",
+                    prefer_long_fireline=True,
+                    prefer_red_tiles=False,
+                    net_offset_tiles=net_offset_tiles,
+                )
+    else:
+        # AUTO mode: before lighting the first log, walk to the best unobstructed straight-line runway if cur_runway < 4
+        fl_box0, fl_rw0, cur_rw0, fl_west0 = find_best_fireline_start_tile(scr0, init_tile, panel_left=panel_left)
+        if fl_box0 is not None and (cur_rw0 == 0 or (cur_rw0 < 4 and fl_rw0 >= cur_rw0 + 2)):
+            last_tile_box = _move_off_blocked_fire_tile(
+                click_fn=click_fn,
+                panel_left=panel_left,
+                last_tile_box=last_tile_box,
+                reason_label=f"Better fireline start (cur={cur_rw0}t -> best={fl_rw0}t)",
+                prefer_long_fireline=True,
+                prefer_red_tiles=False,
+                net_offset_tiles=net_offset_tiles,
+            )
+        else:
+            print(
+                f"[AutoWoodcut] Starting Firemaking right here (runway={cur_rw0}t along west=({fl_west0[0]:+.2f},{fl_west0[1]:+.2f}))."
+            )
 
     for rc, detect_box, log_click_box in log_slots:
         if not running:
@@ -1310,16 +1933,20 @@ def burn_inventory_logs(
             if not running:
                 break
 
-            # On retry -> ALWAYS move to a verified fire-free clear tile (and verify character actually moved!)
+            # On retry -> ALWAYS move to a verified fire-free clear tile (prioritizing Red tiles in MARKED mode!)
             if attempt > 0:
                 last_tile_box = _move_off_blocked_fire_tile(
                     click_fn=click_fn,
                     panel_left=panel_left,
                     last_tile_box=last_tile_box,
                     reason_label=f"Blocked/fire tile on {rc} (attempt {attempt})",
+                    prefer_long_fireline=True,
+                    prefer_red_tiles=is_marked_mode,
+                    used_red_centers=used_red_centers,
+                    net_offset_tiles=net_offset_tiles,
                 )
             else:
-                # Before EVERY log (not just the first!), fast-check if we're currently standing on an active fire!
+                # Before EVERY log, fast-check if we're currently standing on an active fire!
                 if last_tile_box is not None:
                     tx1, ty1, tx2, ty2 = last_tile_box
                     tshot = pyautogui.screenshot(region=(max(0, tx1), max(0, ty1), max(4, tx2 - tx1), max(4, ty2 - ty1)))
@@ -1330,17 +1957,10 @@ def burn_inventory_logs(
                             panel_left=panel_left,
                             last_tile_box=last_tile_box,
                             reason_label="Standing on active fire",
-                        )
-                elif fires_lit == 0:
-                    tile_box, found_fresh = _get_player_tile_with_fallback(scr0, panel_left, last_tile_box)
-                    if found_fresh:
-                        last_tile_box = tile_box
-                    if _tile_has_active_fire(scr0, tile_box):
-                        last_tile_box = _move_off_blocked_fire_tile(
-                            click_fn=click_fn,
-                            panel_left=panel_left,
-                            last_tile_box=last_tile_box,
-                            reason_label="Starting on active fire",
+                            prefer_long_fireline=True,
+                            prefer_red_tiles=is_marked_mode,
+                            used_red_centers=used_red_centers,
+                            net_offset_tiles=net_offset_tiles,
                         )
 
             # Snapshot XP bar digits & any still-floating FM XP icon BEFORE clicking Tinderbox -> Log
@@ -1425,6 +2045,9 @@ def burn_inventory_logs(
                 burned = True
                 fires_lit += 1
                 consecutive_fails = 0
+                # Each lit fire automatically steps the character 1 tile West along (wx0, wy0)
+                net_offset_tiles[0] += wx0
+                net_offset_tiles[1] += wy0
                 print(f"[AutoWoodcut] Fire {fires_lit}/{total_logs} lit! ({reason})")
                 # Wait ~1 OSRS tick (0.55-0.75s) so character finishes stepping 1 tile onto the next clear tile
                 time.sleep(random.uniform(0.55, 0.75))
@@ -1444,6 +2067,18 @@ def burn_inventory_logs(
 
     print(f"[AutoWoodcut] Firemaking phase finished! Lit {fires_lit}/{total_logs} fires.")
     time.sleep(random.uniform(0.40, 0.60))
+
+    # In MARKED mode, walk the character back to the original Green marked tiles (even if firemaking
+    # carried us way West off-screen from the Green tiles!)
+    if is_marked_mode and running and (fires_lit > 0 or np.hypot(*net_offset_tiles) >= 2.0):
+        last_tile_box = _return_to_green_tiles(
+            click_fn=click_fn,
+            panel_left=panel_left,
+            last_tile_box=last_tile_box,
+            net_offset_tiles=net_offset_tiles,
+            green_to_red_tiles=green_to_red_tiles,
+        )
+
     return fires_lit, last_tile_box
 
 
@@ -1507,6 +2142,8 @@ def autowoodcut_worker(
     empty_tree_scans = 0
     xp_bar_info = None
     chat_info = None
+    # Rolling window of observed inter-log durations (sec) for the adaptive 90% log-chance timeout
+    log_intervals = deque(maxlen=20)
 
     while running:
         try:
@@ -1576,6 +2213,30 @@ def autowoodcut_worker(
             if not trees and blacklist:
                 blacklist.clear()
                 trees = detect_standing_trees(screen_bgr, tile_box, panel_left=panel_left, blacklist=None)
+
+            # In MARKED mode, prioritize trees nearest to Green (#00FF00) marked tiles!
+            if mode == "marked":
+                greens = detect_marked_tiles(screen_bgr, "green", panel_left=panel_left)
+                if greens:
+                    green_trees = select_trees_near_green_tiles(trees, greens, tile_box, max_green_dist_tiles=3.8)
+                    if green_trees:
+                        trees = green_trees
+                    else:
+                        # All trees beside the Green markers are currently stumps -> wait cleanly for respawn!
+                        status_text = "WAIT GREEN TREE"
+                        time.sleep(0.35)
+                        continue
+                else:
+                    # Green markers scrolled off-screen -> walk back East/home to find them!
+                    print("[AutoWoodcut] MARKED mode: Green tiles not visible -> returning to Green tiles.")
+                    last_tile_box = _return_to_green_tiles(
+                        click_fn=click_fn,
+                        panel_left=panel_left,
+                        last_tile_box=last_tile_box,
+                        net_offset_tiles=[-5.0, 0.0],
+                        green_to_red_tiles=None,
+                    )
+                    continue
 
             if not trees:
                 empty_tree_scans += 1
@@ -1648,7 +2309,7 @@ def autowoodcut_worker(
             stopped_since = None
 
             walk_timeout = min(9.0, max(5.2, 3.6 + target["dist_tiles"] * 0.55))
-            chop_per_log_timeout = 25.0
+            chop_per_log_timeout, est_mean, est_p = compute_chop_timeout_90(log_intervals, confidence=0.90)
             hard_max_cycle = 90.0  # Generous cap for multi-log Oak/Willow/Yew trees
             time.sleep(random.uniform(0.35, 0.45))
 
@@ -1736,6 +2397,11 @@ def autowoodcut_worker(
 
                 # --- Handle Log Chopped! ---
                 if log_gained_reason is not None:
+                    # Record pure chop duration (from swing start or previous log -> this log) to adapt 90% timeout!
+                    if swinging:
+                        chop_dt = max(1.2, min(35.0, now - last_progress_time))
+                        log_intervals.append(chop_dt)
+                        chop_per_log_timeout, est_mean, est_p = compute_chop_timeout_90(log_intervals, confidence=0.90)
                     gained_any_log = True
                     swinging = True
                     stopped_since = None
@@ -1749,7 +2415,10 @@ def autowoodcut_worker(
                             inv_chk = capture_inventory_state(get_slots_fn, ui_scale=ui_scale)
                             last_occ = sum(1 for info in inv_chk.values() if info["occupied"])
                     status_text = f"CHOP ({last_occ}/28)"
-                    print(f"[AutoWoodcut] Log chopped! ({log_gained_reason}, inv={last_occ}/28)")
+                    print(
+                        f"[AutoWoodcut] Log chopped! ({log_gained_reason}, inv={last_occ}/28, "
+                        f"mean={est_mean:.1f}s, p={est_p*100:.0f}%, t90={chop_per_log_timeout:.1f}s)"
+                    )
 
                     if last_occ >= 28:
                         print("[AutoWoodcut] Inventory reached 28/28! Switching to Firemaking...")
@@ -1837,7 +2506,10 @@ def autowoodcut_worker(
                             f"blacklisting ({tx},{ty}) for 10s & rescanning."
                         )
                     else:
-                        print(f"[AutoWoodcut] Chop wait timed out after {elapsed_since_progress:.1f}s -> rescanning trees.")
+                        print(
+                            f"[AutoWoodcut] Chop wait reached 90%-log-chance timeout "
+                            f"({elapsed_since_progress:.1f}s / t90={chop_per_log_timeout:.1f}s, p={est_p*100:.0f}%) -> rescanning trees."
+                        )
                     break
 
                 time.sleep(0.10)

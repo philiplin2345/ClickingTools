@@ -3104,6 +3104,12 @@ def _ensure_inventory_tab_open(max_retries=2):
     return _is_inventory_tab_open()
 
 
+def on_f3_press(e):
+    """F3: Toggle Auto-Woodcut mode between AUTO (nearest trees) and MARKED (Green trees -> Red fire tiles -> Return)."""
+    if e.event_type == keyboard.KEY_DOWN:
+        autowoodcut.toggle_mode()
+
+
 def on_f4_press(e):
     """F4: Toggle Auto-Woodcut + Firemaking (chops nearest trees, then burns full inventory with Tinderbox)."""
     if e.event_type == keyboard.KEY_DOWN:
@@ -3118,13 +3124,15 @@ def on_f4_press(e):
 
 
 def on_f5_press(e):
-    """F5: Toggle Dynamic 3-Rock Powerminer (detects Cyan Player Tile + adjacent rocks & Shift-drops mined ore when full)."""
+    """F5: Toggle Universal Powerminer (detects Cyan Player Tile + adjacent rocks of any ore & Shift-drops ores when full)."""
     if e.event_type == keyboard.KEY_DOWN:
         automine.toggle_automine(
             get_slots_fn=get_inventory_slot_boxes,
             click_fn=fast_click_spot,
             get_panel_left_fn=_get_panel_left_x,
             get_ui_scale_fn=lambda: ui_scale,
+            is_inv_open_fn=_is_inventory_tab_open,
+            ensure_inv_open_fn=_ensure_inventory_tab_open,
         )
 
 
@@ -3136,6 +3144,7 @@ bind_numpad_key("numpad 3", on_numpad3_press)
 bind_numpad_key("numpad 4", on_numpad4_press)
 bind_numpad_key("numpad 5", on_numpad5_press)
 bind_numpad_key("numpad 6", on_numpad6_press)
+keyboard.on_press_key("f3", on_f3_press)
 keyboard.on_press_key("f4", on_f4_press)
 keyboard.on_press_key("f5", on_f5_press)
 keyboard.on_press_key("f6", toggle_bank_architect)
@@ -3149,7 +3158,7 @@ keyboard.on_press_key("`", toggle_auto_overhead_watcher)
 keyboard.on_press_key("esc", on_esc_press)
 print(
     "Listening for Numpad 0 (Melee+Spec), Numpad 1-3 (Mage/Range/Melee), Numpad 4-6 (Prot Mage/Range/Melee), "
-    "F4 (Woodcut+FM), F5 (Auto-Mine), F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
+    "F3 (WC Mode: Auto/Marked), F4 (Woodcut+FM), F5 (Auto-Mine), F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
     "F10 (refresh), F11 (PKer alarm), and F12 (Ice/Blood Barrage). Press Ctrl+C to exit."
 )
 
@@ -3215,6 +3224,7 @@ def start_always_on_top_overlay():
             ("num5", "Numpad 5", "Prot Range"),
             ("num6", "Numpad 6", "Prot Melee"),
             ("tilde", "` (Tilde)", "Auto-Style Switch"),
+            ("f3", "F3", "WC Mode"),
             ("f4", "F4", "Woodcut + FM"),
             ("f5", "F5", "Powerminer"),
             ("f6", "F6", "Bank Architect"),
@@ -3304,6 +3314,13 @@ def start_always_on_top_overlay():
                 val_labels["tilde"].config(
                     text=f"Auto-Style: {'ON [ARMED]' if auto_overhead_watching else 'OFF'}",
                     fg="#98c379" if auto_overhead_watching else "#abb2bf",
+                )
+
+                # F3 Woodcut Mode (AUTO vs MARKED G/R)
+                wc_mode = getattr(autowoodcut, "mode", "auto")
+                val_labels["f3"].config(
+                    text=f"WC Mode:    {'MARKED (G/R)' if wc_mode == 'marked' else 'AUTO'}",
+                    fg="#e5c07b" if wc_mode == "marked" else "#abb2bf",
                 )
 
                 # F4 Woodcut + Firemaking
