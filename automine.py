@@ -14,6 +14,7 @@ status_text = "OFF"
 
 CHAT_YOU_MANAGE_MINE_PATH = os.path.join("images", "chat_you_manage_to_mine_some.png")
 CHAT_YOU_SWING_PICK_PATH = os.path.join("images", "chat_you_swing_pick.png")
+CHAT_NO_ORE_AVAILABLE_PATH = os.path.join("images", "chat_no_ore_available.png")
 
 _gray_template_cache = {}
 
@@ -69,18 +70,19 @@ def _load_gray_template(path, ui_scale=1.0):
 # Chatbox Message Detection ("You swing your pick at the rock." / "You manage to mine some <ore>.")
 # ---------------------------------------------------------------------------
 
-def locate_chatbox_bounds(screen_bgr):
+def locate_chatbox_bounds(screen_bgr, panel_left=1400):
     """
     Dynamically locate the bottom-left OSRS chatbox parchment area.
+    Works for BOTH fullscreen and windowed RuneLite positioned anywhere on screen.
     Returns dict {"box": (cx1, cy1, cx2, cy2), "bottom_line_box": (bx1, by1, bx2, by2), "width": cw}
     or None if chatbox parchment is not visible.
     """
     if screen_bgr is None or screen_bgr.size == 0:
         return None
     sh, sw = screen_bgr.shape[:2]
-    ry1 = max(0, int(round(sh * 0.65)))
-    ry2 = max(ry1 + 40, sh - 25)
-    rx2 = min(sw, max(450, int(round(sw * 0.48))))
+    ry1 = 80
+    ry2 = max(ry1 + 40, sh - 20)
+    rx2 = min(sw, max(520, int(panel_left) + 40))
 
     roi = screen_bgr[ry1:ry2, 0:rx2]
     if roi.size == 0:
@@ -102,11 +104,23 @@ def locate_chatbox_bounds(screen_bgr):
     if num <= 1:
         return None
 
-    best_i = max(range(1, num), key=lambda i: stats[i][4])
-    px, py, pw, ph, area = stats[best_i]
-    if pw < 300 or ph < 90 or area < 25000:
+    best_i = None
+    best_area = 0
+    for i in range(1, num):
+        px, py, pw, ph, area = stats[i]
+        if pw < 300 or ph < 90 or ph > 320 or area < 25000:
+            continue
+        aspect = pw / float(max(1, ph))
+        if aspect < 2.2 or aspect > 7.5:
+            continue
+        if area > best_area:
+            best_area = area
+            best_i = i
+
+    if best_i is None:
         return None
 
+    px, py, pw, ph, _ = stats[best_i]
     cx1 = int(px)
     cy1 = int(ry1 + py)
     cx2 = int(px + pw)
@@ -129,6 +143,7 @@ def classify_mining_chat_line(line_gray, ui_scale=1.0, threshold=0.72):
     """
     Classify the newest game chatbox line during Mining:
       - Returns "manage_mine" if it matches "You manage to mine some <ore>." (works for ALL ore types!)
+      - Returns "no_ore"      if it matches "There is currently no ore available in this rock."
       - Returns "swing"       if it matches "You swing your pick at the rock."
       - Returns None otherwise.
     """
@@ -145,7 +160,15 @@ def classify_mining_chat_line(line_gray, ui_scale=1.0, threshold=0.72):
         if float(v_m) >= threshold and loc_m[0] <= int(round(20 * s)):
             return "manage_mine"
 
-    # 2. Check "You swing your pick at the rock."
+    # 2. Check "There is currently no ore available in this rock."
+    t_no = _load_gray_template(CHAT_NO_ORE_AVAILABLE_PATH, ui_scale=ui_scale)
+    if t_no is not None and lh >= t_no.shape[0] and lw >= t_no.shape[1]:
+        r_no = cv2.matchTemplate(line_gray, t_no, cv2.TM_CCOEFF_NORMED)
+        _, v_no, _, loc_no = cv2.minMaxLoc(r_no)
+        if float(v_no) >= threshold and loc_no[0] <= int(round(20 * s)):
+            return "no_ore"
+
+    # 3. Check "You swing your pick at the rock."
     t_sw = _load_gray_template(CHAT_YOU_SWING_PICK_PATH, ui_scale=ui_scale)
     if t_sw is not None and lh >= t_sw.shape[0] and lw >= t_sw.shape[1]:
         r_sw = cv2.matchTemplate(line_gray, t_sw, cv2.TM_CCOEFF_NORMED)
@@ -211,14 +234,14 @@ def _snapshot_chatbox_state(chat_info):
 def locate_cyan_player_tile(screen_bgr, panel_left=1400):
     """
     Locate the RuneLite cyan true-tile / player-tile border (#00FFFF) in the 3D game viewport.
-    Excludes the top-left HUD/buffs box, bottom-left chatbox, and right-hand side panel.
+    Supports zoomed-out through heavily zoomed-in cameras (tile size 24..750px) and windowed clients.
     Returns (x1, y1, x2, y2) or None.
     """
     sh, sw = screen_bgr.shape[:2]
-    vx1 = 100
+    vx1 = 20
     vy1 = 70
-    vx2 = min(sw - 40, max(500, int(panel_left) - 10))
-    vy2 = max(vy1 + 100, sh - 100)
+    vx2 = min(sw - 20, max(500, int(panel_left) - 10))
+    vy2 = max(vy1 + 100, sh - 60)
 
     roi = screen_bgr[vy1:vy2, vx1:vx2]
     if roi.size == 0:
@@ -228,9 +251,9 @@ def locate_cyan_player_tile(screen_bgr, panel_left=1400):
     g = roi[:, :, 1].astype(np.int16)
     r = roi[:, :, 2].astype(np.int16)
 
-    # Pure Cyan (#00FFFF): B >= 200, G >= 200, R <= 50, |B - G| <= 28
-    cyan_mask = ((b >= 200) & (g >= 200) & (r <= 50) & (np.abs(b - g) <= 28)).astype(np.uint8)
-    kernel = np.ones((7, 7), dtype=np.uint8)
+    # Cyan (#00FFFF) including anti-aliased thin border pixels when zoomed in
+    cyan_mask = ((b >= 175) & (g >= 175) & (r <= 70) & (np.abs(b - g) <= 35)).astype(np.uint8)
+    kernel = np.ones((11, 11), dtype=np.uint8)
     closed = cv2.morphologyEx(cyan_mask, cv2.MORPH_CLOSE, kernel)
 
     num, _, stats, _ = cv2.connectedComponentsWithStats(closed)
@@ -239,8 +262,8 @@ def locate_cyan_player_tile(screen_bgr, panel_left=1400):
 
     for i in range(1, num):
         tx, ty, tw, th, area = stats[i]
-        # A 1x1 game tile at normal/zoomed OSRS distances is roughly square/perspective (30..260px)
-        if 30 <= tw <= 260 and 28 <= th <= 260 and area >= 100:
+        # A 1x1 game tile from zoomed-out to heavily zoomed-in (including 4K/high-DPI displays)
+        if 24 <= tw <= 750 and 22 <= th <= 750 and area >= 100:
             aspect = tw / float(max(1, th))
             if 0.55 <= aspect <= 1.75 and area > best_area:
                 best_area = area
@@ -353,19 +376,65 @@ def _trim_player_edge_mask(rock_mask, direction):
     return trimmed
 
 
-def _compute_lab_diff_stats(cur_lab, ref_lab, mask_u8):
+def _rock_color_signature(sub_bgr, rock_mask):
     """
-    Compute (mean_delta_e, shifted_fraction) between `cur_lab` and `ref_lab` over `mask_u8 > 0`.
+    Compute a size-invariant, tooltip-resistant color signature of a rock from its foreground pixels.
+    Excludes dark hover-tooltip backgrounds (V < 35) and bright cyan tooltip text (B,G >= 170, R <= 80)
+    so hovering 'Mine Rocks' over a rock or slight cyan-tile jitter never corrupts availability detection.
     """
-    if cur_lab.shape != ref_lab.shape:
-        return 0.0, 0.0
-    valid = mask_u8 > 0
+    b = sub_bgr[:, :, 0].astype(np.int16)
+    g = sub_bgr[:, :, 1].astype(np.int16)
+    r = sub_bgr[:, :, 2].astype(np.int16)
+    vmax = np.maximum(np.maximum(r, g), b)
+    vmin = np.minimum(np.minimum(r, g), b)
+    not_tooltip = (vmax >= 35) & ~((b >= 170) & (g >= 170) & (r <= 80))
+
+    valid = (rock_mask > 0) & not_tooltip
+    if int(np.count_nonzero(valid)) < 30:
+        valid = rock_mask > 0
     if int(np.count_nonzero(valid)) < 20:
-        valid = np.ones(cur_lab.shape[:2], dtype=bool)
-    diff = np.linalg.norm(cur_lab[valid] - ref_lab[valid], axis=1)
-    mean_de = float(np.mean(diff))
-    shifted_frac = float(np.mean(diff >= 15.0))
-    return mean_de, shifted_frac
+        valid = np.ones(sub_bgr.shape[:2], dtype=bool)
+
+    lab = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    pts_lab = lab[valid]
+    chroma = (vmax - vmin)[valid].astype(np.float32)
+    v_vals = vmax[valid].astype(np.float32)
+    return {
+        "med_L": float(np.median(pts_lab[:, 0])),
+        "med_A": float(np.median(pts_lab[:, 1])),
+        "med_B": float(np.median(pts_lab[:, 2])),
+        "med_chroma": float(np.median(chroma)),
+        "p25_V": float(np.percentile(v_vals, 25)),
+        "p85_V": float(np.percentile(v_vals, 85)),
+    }
+
+
+def _sig_distance(sig_a, sig_b):
+    """Perceptual distance between two rock color signatures (LAB median + chroma median)."""
+    if sig_a is None or sig_b is None:
+        return 999.0
+    return float(
+        math.sqrt(
+            (sig_a["med_L"] - sig_b["med_L"]) ** 2
+            + (sig_a["med_A"] - sig_b["med_A"]) ** 2
+            + (sig_a["med_B"] - sig_b["med_B"]) ** 2
+            + (sig_a["med_chroma"] - sig_b["med_chroma"]) ** 2
+        )
+    )
+
+
+def looks_like_depleted_stump(sig):
+    """
+    Universal OSRS depleted rock detector (works BEFORE any rock has ever been mined!):
+    Every depleted rock stump in OSRS turns neutral matte mid-grey:
+      - Low median chroma (med_chroma <= 12.0; rejects Copper=60, Iron=41, Basalt=17-20, Gold/Clay/Mithril/Addy/Rune/Amethyst)
+      - Mid brightness (45 <= p25_V <= 95 and p85_V <= 110; rejects bright silver Tin/Silver p85_V>=125 and dark Coal p25_V<=40)
+    """
+    return (
+        sig["med_chroma"] <= 12.0
+        and 45.0 <= sig["p25_V"] <= 95.0
+        and sig["p85_V"] <= 110.0
+    )
 
 
 def inspect_adjacent_rocks(screen_bgr, tile_box, panel_left=1400, rock_templates=None, blacklisted_dirs=None):
@@ -377,10 +446,9 @@ def inspect_adjacent_rocks(screen_bgr, tile_box, panel_left=1400, rock_templates
       1. Estimates the local ground LAB color & variance around the player's cyan tile.
       2. Segments each adjacent tile for contiguous 3D foreground blobs distinct from the ground
          (morphological opening removes scattered pebbles and thin 1-2px RuneLite lines).
-      3. Requires a substantial contiguous blob + 3D shading contrast (L_range), and for 'north'
-         verifies rock presence in the upper zone above the player's hat/head.
-      4. If a direction already has learned `unmined_lab` vs `depleted_lab` templates from earlier
-         in this session, classifies whether the rock is currently unmined (available) or depleted!
+      3. Computes a size-invariant, tooltip-resistant color signature for each rock.
+      4. Rejects depleted neutral-grey rock stumps IMMEDIATELY (even on frame 1 or after zoom/drop!)
+         AND compares against learned unmined vs depleted color signatures when available.
     """
     sh, sw = screen_bgr.shape[:2]
     tx1, ty1, tx2, ty2 = tile_box
@@ -391,6 +459,7 @@ def inspect_adjacent_rocks(screen_bgr, tile_box, panel_left=1400, rock_templates
     diff_thresh = max(14.0, ground_std * 3.5)
     windows = _build_cardinal_windows(tile_box, sw, sh)
     rock_templates = rock_templates or {}
+    shared_dep_sig = rock_templates.get("_shared_depleted_sig")
     blacklisted_dirs = blacklisted_dirs or set()
 
     results = {}
@@ -439,13 +508,28 @@ def inspect_adjacent_rocks(screen_bgr, tile_box, panel_left=1400, rock_templates
             if upper_fg_frac < 0.12 or (float(u_max) / float(upper_total)) < 0.05:
                 is_rock = False
 
-        # Determine availability using learned unmined vs depleted templates when available
+        trimmed_mask = _trim_player_edge_mask(opened, direction)
+        sig = _rock_color_signature(sub, trimmed_mask)
+
+        # Determine availability:
+        #   1. Reject neutral matte mid-grey depleted rock stumps immediately (even on frame 1 or after drop!)
+        #   2. If we have learned size-invariant unmined vs depleted color signatures, compare directly!
         available = is_rock
-        tmpl = rock_templates.get(direction)
-        if is_rock and tmpl is not None and tmpl["unmined_lab"].shape == lab.shape:
-            d_unmined, _ = _compute_lab_diff_stats(lab, tmpl["unmined_lab"], tmpl["mask"])
-            d_depleted, _ = _compute_lab_diff_stats(lab, tmpl["depleted_lab"], tmpl["mask"])
-            available = (d_unmined + 1.5) < d_depleted
+        if is_rock:
+            if looks_like_depleted_stump(sig):
+                available = False
+            else:
+                tmpl = rock_templates.get(direction)
+                dep_sig = tmpl.get("depleted_sig") if isinstance(tmpl, dict) else None
+                unm_sig = tmpl.get("unmined_sig") if isinstance(tmpl, dict) else None
+                if dep_sig is None:
+                    dep_sig = shared_dep_sig
+                if unm_sig is not None and dep_sig is not None:
+                    d_unm = _sig_distance(sig, unm_sig)
+                    d_dep = _sig_distance(sig, dep_sig)
+                    available = (d_unm + 2.0) < d_dep
+                elif dep_sig is not None and _sig_distance(sig, dep_sig) <= 7.5:
+                    available = False
 
         # Center click box squarely on the rock's largest foreground blob (avoiding player head on north)
         if is_rock and best_label > 0:
@@ -481,8 +565,9 @@ def inspect_adjacent_rocks(screen_bgr, tile_box, panel_left=1400, rock_templates
             "fg_frac": fg_frac,
             "max_comp_frac": max_comp_frac,
             "l_range": l_range,
-            "rock_mask": _trim_player_edge_mask(opened, direction),
+            "rock_mask": trimmed_mask,
             "lab": lab,
+            "sig": sig,
             "click_box": click_box,
         }
 
@@ -698,6 +783,7 @@ def shift_drop_mined_slots(get_slots_fn, locked_slots, click_fn, ui_scale=1.0, e
     finally:
         time.sleep(random.uniform(0.03, 0.05))
         pyautogui.keyUp("shift", _pause=False)
+        pyautogui.keyUp("shiftleft", _pause=False)
 
     time.sleep(random.uniform(0.18, 0.26))
     return len(to_drop)
@@ -765,6 +851,7 @@ def automine_worker(
     chat_info = None
     chat_swing_confirmed_ever = False
     ore_intervals = deque(maxlen=20)
+    wait_respawn_since = None
 
     while running:
         try:
@@ -792,7 +879,7 @@ def automine_worker(
                                 _unlock_matching_preexisting_ores(inv_now, locked_slots, mined_ore_sigs)
 
                     if occupied_count >= 28:
-                        shift_drop_mined_slots(
+                        dropped = shift_drop_mined_slots(
                             get_slots_fn,
                             locked_slots,
                             click_fn,
@@ -802,8 +889,14 @@ def automine_worker(
                         )
                         if not running:
                             break
+                        # Clear learned rock depletion templates after dropping so stale arm/idle diffs
+                        # can NEVER leave the miner stuck in WAIT RESPAWN after a drop cycle!
+                        rock_templates.clear()
+                        no_change_strikes.clear()
+                        wait_respawn_since = None
                         inv_now = capture_inventory_occupancy(get_slots_fn, ui_scale=ui_scale)
                         occupied_count = sum(1 for occ, _, _ in inv_now.values() if occ)
+                        print(f"[AutoMine] Dropped {dropped} ore(s) (inv={occupied_count}/28) -> resuming mining.")
                 else:
                     occupied_count = None
             else:
@@ -814,7 +907,7 @@ def automine_worker(
 
             # Anchor chatbox for "You swing your pick at the rock." & "You manage to mine some <ore>." detection
             if chat_info is None:
-                cand_chat = locate_chatbox_bounds(screen_bgr)
+                cand_chat = locate_chatbox_bounds(screen_bgr, panel_left=panel_left)
                 if cand_chat is not None:
                     chat_info = cand_chat
                     print(f"[AutoMine] Anchored chatbox at {chat_info['box']} for 'You manage to mine some <ore>.' detection.")
@@ -823,12 +916,16 @@ def automine_worker(
             if tile_box is not None:
                 cur_cx = 0.5 * (tile_box[0] + tile_box[2])
                 cur_cy = 0.5 * (tile_box[1] + tile_box[3])
+                cur_tw = max(40, tile_box[2] - tile_box[0])
+                cur_th = max(40, tile_box[3] - tile_box[1])
                 if anchor_tile_center is not None:
                     shift = max(abs(cur_cx - anchor_tile_center[0]), abs(cur_cy - anchor_tile_center[1]))
-                    if shift > 10.0:
+                    # Only reset on genuine player step / large camera pan (not 10-20px cyan border jitter)
+                    if shift > max(28.0, 0.28 * min(cur_tw, cur_th)):
                         rock_templates.clear()
                         active_rock_dirs = None
                         no_change_strikes.clear()
+                        wait_respawn_since = None
                         anchor_tile_center = (cur_cx, cur_cy)
                 else:
                     anchor_tile_center = (cur_cx, cur_cy)
@@ -851,7 +948,7 @@ def automine_worker(
 
             # Discover adjacent rock directions (never empty ground)
             detected_rocks = [d for d in rotation_order if rocks[d]["is_rock"]]
-            if active_rock_dirs is None:
+            if not active_rock_dirs:
                 if detected_rocks:
                     active_rock_dirs = detected_rocks
                     summary = ", ".join(
@@ -879,13 +976,26 @@ def automine_worker(
                     break
 
             if chosen_dir is None:
+                now_w = time.time()
+                if wait_respawn_since is None:
+                    wait_respawn_since = now_w
+                # Safety timeout: never freeze forever in WAIT RESPAWN if a depleted template went stale!
+                _, est_mean_w, _ = compute_mine_timeout_90(ore_intervals, confidence=0.90)
+                max_respawn_wait = max(6.5, min(18.0, est_mean_w * 2.2))
+                if (now_w - wait_respawn_since) >= max_respawn_wait:
+                    print(f"[AutoMine] WAIT RESPAWN exceeded {max_respawn_wait:.1f}s -> clearing stale rock templates & resuming.")
+                    rock_templates.clear()
+                    wait_respawn_since = None
+                    continue
                 status_text = "WAIT RESPAWN"
                 time.sleep(0.12)
                 continue
 
+            wait_respawn_since = None
+
             target_info = rocks[chosen_dir]
             wx1, wy1, wx2, wy2 = target_info["window"]
-            before_lab = target_info["lab"]
+            before_sig = target_info["sig"]
             rock_mask = target_info["rock_mask"]
             inv_before = occupied_count
             pre_cx = 0.5 * (tile_box[0] + tile_box[2])
@@ -905,13 +1015,14 @@ def automine_worker(
             click_fn(target_info["click_box"])
             print(
                 f"[AutoMine] Mining '{chosen_dir}' rock at {target_info['click_box']} "
-                f"(fg={target_info['fg_frac']:.2f}, mean={est_mean:.1f}s, t90={mine_timeout:.1f}s)"
+                f"(ch={before_sig['med_chroma']:.1f}, mean={est_mean:.1f}s, t90={mine_timeout:.1f}s)"
             )
 
             mine_start = time.time()
             swing_start = mine_start
             swinging = False
             mined_reason = None
+            hit_no_ore = False
             stolen_hits = 0
             last_inv_poll = 0.0
             time.sleep(random.uniform(0.35, 0.45))
@@ -944,13 +1055,12 @@ def automine_worker(
                     print(f"[AutoMine] Reached 90% timeout ({mine_timeout:.1f}s) on '{chosen_dir}' -> rotating.")
                     break
 
-                # --- Signal A: Chatbox ("You swing your pick..." / "You manage to mine some <ore>." / Level-Up) ---
+                # --- Signal A: Chatbox ("You swing..." / "You manage to mine some..." / "There is currently no ore..." / Level-Up) ---
                 if chat_info is not None and prev_chat_state is not None:
                     cur_chat = _snapshot_chatbox_state(chat_info)
                     if cur_chat is not None:
                         if cur_chat["total_blue_px"] >= 100 and prev_blue_px < 60:
                             mined_reason = f"mining_levelup (blue={cur_chat['total_blue_px']}px)"
-                            # Re-anchor chatbox next loop once banner dismisses
                             prev_chat_state = cur_chat
                             prev_blue_px = cur_chat["total_blue_px"]
                         else:
@@ -970,7 +1080,19 @@ def automine_worker(
                                     if prev_line_kind == "manage_mine" and old_bot_kind != "manage_mine":
                                         kind = "manage_mine"
 
-                                if kind == "swing" and not swinging:
+                                if kind == "no_ore":
+                                    hit_no_ore = True
+                                    prev_chat_state = cur_chat
+                                    prev_blue_px = cur_chat["total_blue_px"]
+                                    # Immediately learn this depleted signature and rotate without stalling!
+                                    sub_dep = cv2.cvtColor(np.array(pyautogui.screenshot(region=(wx1, wy1, max(4, wx2 - wx1), max(4, wy2 - wy1)))), cv2.COLOR_RGB2BGR)
+                                    dep_sig_now = _rock_color_signature(sub_dep, rock_mask)
+                                    rock_templates["_shared_depleted_sig"] = dep_sig_now
+                                    if isinstance(rock_templates.get(chosen_dir), dict):
+                                        rock_templates[chosen_dir]["depleted_sig"] = dep_sig_now
+                                    print(f"[AutoMine] Chat: 'There is currently no ore available' on '{chosen_dir}' -> skipping immediately.")
+                                    break
+                                elif kind == "swing" and not swinging:
                                     swinging = True
                                     chat_swing_confirmed_ever = True
                                     swing_start = now
@@ -989,7 +1111,6 @@ def automine_worker(
                         inv_check = capture_inventory_occupancy(get_slots_fn, ui_scale=ui_scale)
                         cur_occ = sum(1 for occ, _, _ in inv_check.values() if occ)
                         if cur_occ > inv_before:
-                            # Give chatbox 1 tiny frame (~80ms) to confirm "You manage to mine some..." if visible
                             mined_reason = f"inv_gained ({inv_before}->{cur_occ})"
 
                 if mined_reason is not None:
@@ -1003,45 +1124,45 @@ def automine_worker(
                         f"mean={new_mean:.1f}s, p={new_p*100:.0f}%, t90={new_t90:.1f}s)"
                     )
 
-                    # Brief settle so the rock's depleted model renders, then learn unmined vs depleted templates
+                    # Brief settle so the rock's depleted model renders, then learn size-invariant color signatures
                     time.sleep(random.uniform(0.10, 0.16))
                     sub_shot2 = pyautogui.screenshot(region=(wx1, wy1, max(4, wx2 - wx1), max(4, wy2 - wy1)))
-                    cur_lab2 = cv2.cvtColor(cv2.cvtColor(np.array(sub_shot2), cv2.COLOR_RGB2BGR), cv2.COLOR_BGR2LAB).astype(np.float32)
-                    mean_de2, shifted_frac2 = _compute_lab_diff_stats(cur_lab2, before_lab, rock_mask)
-                    if shifted_frac2 >= 0.12 or mean_de2 >= 7.0:
+                    sub_bgr2 = cv2.cvtColor(np.array(sub_shot2), cv2.COLOR_RGB2BGR)
+                    after_sig = _rock_color_signature(sub_bgr2, rock_mask)
+                    if _sig_distance(before_sig, after_sig) >= 8.0 or looks_like_depleted_stump(after_sig):
                         rock_templates[chosen_dir] = {
-                            "unmined_lab": before_lab.copy(),
-                            "depleted_lab": cur_lab2.copy(),
-                            "mask": rock_mask.copy(),
+                            "unmined_sig": before_sig,
+                            "depleted_sig": after_sig,
                         }
+                        rock_templates["_shared_depleted_sig"] = after_sig
                     break
 
-                # --- Signal C: Stolen-rock check (ONLY if we already have an exact learned depleted template!) ---
-                tmpl = rock_templates.get(chosen_dir)
-                if tmpl is not None and (now - mine_start) >= 0.70:
+                # --- Signal C: Stolen-rock check using size-invariant color signature ---
+                if (now - mine_start) >= 0.70:
                     sub_shot = pyautogui.screenshot(region=(wx1, wy1, max(4, wx2 - wx1), max(4, wy2 - wy1)))
-                    cur_lab = cv2.cvtColor(cv2.cvtColor(np.array(sub_shot), cv2.COLOR_RGB2BGR), cv2.COLOR_BGR2LAB).astype(np.float32)
-                    if cur_lab.shape == tmpl["depleted_lab"].shape:
-                        d_unm, _ = _compute_lab_diff_stats(cur_lab, tmpl["unmined_lab"], tmpl["mask"])
-                        d_dep, _ = _compute_lab_diff_stats(cur_lab, tmpl["depleted_lab"], tmpl["mask"])
-                        if (d_dep + 2.0) < d_unm:
-                            stolen_hits += 1
-                            if stolen_hits >= 3:
-                                print(f"[AutoMine] '{chosen_dir}' rock depleted before ore gained (stolen/empty) -> rotating.")
-                                break
-                        else:
-                            stolen_hits = 0
+                    sub_bgr = cv2.cvtColor(np.array(sub_shot), cv2.COLOR_RGB2BGR)
+                    cur_sig = _rock_color_signature(sub_bgr, rock_mask)
+                    tmpl = rock_templates.get(chosen_dir)
+                    dep_sig = tmpl.get("depleted_sig") if isinstance(tmpl, dict) else rock_templates.get("_shared_depleted_sig")
+                    is_now_dep = looks_like_depleted_stump(cur_sig) or (
+                        dep_sig is not None and (_sig_distance(cur_sig, dep_sig) + 3.0) < _sig_distance(cur_sig, before_sig)
+                    )
+                    if is_now_dep:
+                        stolen_hits += 1
+                        if stolen_hits >= 3:
+                            print(f"[AutoMine] '{chosen_dir}' rock depleted before ore gained (stolen/empty) -> rotating.")
+                            break
+                    else:
+                        stolen_hits = 0
 
                 # --- Early exit if we clicked an already-depleted rock before learning its template ---
-                # Once we've confirmed chatbox prints "You swing your pick...", clicking a depleted rock
-                # never produces a swing message; exit after ~2.2s instead of stalling the full timeout.
                 if chat_swing_confirmed_ever and not swinging and (now - mine_start) >= 2.2:
                     print(f"[AutoMine] No 'You swing your pick...' within 2.2s on '{chosen_dir}' (likely depleted) -> rotating.")
                     break
 
                 time.sleep(0.10)
 
-            if mined_reason is None:
+            if mined_reason is None and not hit_no_ore:
                 strikes = no_change_strikes.get(chosen_dir, 0) + 1
                 no_change_strikes[chosen_dir] = strikes
                 other_working = any(no_change_strikes.get(d, 0) == 0 for d in active_rock_dirs if d != chosen_dir)
