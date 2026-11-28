@@ -12,6 +12,7 @@ status_text = "OFF"
 
 TINDERBOX_TEMPLATE_PATH = os.path.join("images", "tinderbox.png")
 LOGS_TEMPLATE_PATH = os.path.join("images", "logs.png")
+AXE_SILHOUETTE_PATH = os.path.join("images", "axe_silhouette.png")
 FM_XP_ICON_PATH = os.path.join("images", "fm_xp_icon.png")
 WC_XP_ICON_PATH = os.path.join("images", "wc_xp_icon.png")
 XP_TOTAL_ICON_PATH = os.path.join("images", "xp_total_icon.png")
@@ -243,12 +244,78 @@ def find_tinderbox_slot(inv_state, ui_scale=1.0, threshold=0.72):
     return best
 
 
+def _extract_item_silhouette(slot_bgr):
+    """
+    Extract the binary silhouette mask (filled interior + 1px black outline) of an OSRS item
+    in an inventory slot patch. Immune to both item color tier (e.g. Bronze..Dragon axe,
+    Normal..Magic logs) and transparent inventory backgrounds.
+    """
+    if slot_bgr is None or slot_bgr.size == 0:
+        return None
+    b = slot_bgr[:, :, 0]
+    g = slot_bgr[:, :, 1]
+    r = slot_bgr[:, :, 2]
+    outline = ((b < 38) & (g < 38) & (r < 38)).astype(np.uint8) * 255
+    closed = cv2.dilate(outline, np.ones((3, 3), np.uint8), iterations=1)
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    best_c = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(best_c) < 80:
+        return None
+    filled = np.zeros_like(outline)
+    cv2.drawContours(filled, [best_c], -1, 255, thickness=cv2.FILLED)
+    return cv2.erode(filled, np.ones((3, 3), np.uint8), iterations=1)
+
+
+def _match_silhouette(slot_mask, tmpl_mask):
+    """Match a binary silhouette template against an extracted item silhouette. Returns float score."""
+    if slot_mask is None or tmpl_mask is None:
+        return -1.0
+    sh, sw = slot_mask.shape[:2]
+    th, tw = tmpl_mask.shape[:2]
+    if sh < th or sw < tw:
+        pad_y = max(0, (th - sh + 1) // 2 + 1)
+        pad_x = max(0, (tw - sw + 1) // 2 + 1)
+        slot_mask = cv2.copyMakeBorder(slot_mask, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=0)
+    res = cv2.matchTemplate(slot_mask, tmpl_mask, cv2.TM_CCOEFF_NORMED)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    return float(res.max())
+
+
+def is_axe_slot(slot_bgr, ui_scale=1.0, threshold=0.78):
+    """
+    Return True if `slot_bgr` contains ANY OSRS axe (Bronze, Iron, Steel, Black, Mithril,
+    Adamant, Rune, Dragon, etc.) by matching the universal OSRS axe silhouette (`images/axe_silhouette.png`).
+    Prevents Firemaking from EVER clicking Tinderbox on an axe even if you equip/swap axes mid-session!
+    """
+    axe_tmpl = _load_gray_template(AXE_SILHOUETTE_PATH, ui_scale=ui_scale)
+    if axe_tmpl is None:
+        return False
+    axe_bin = (axe_tmpl > 127).astype(np.uint8) * 255
+    slot_mask = _extract_item_silhouette(slot_bgr)
+    return _match_silhouette(slot_mask, axe_bin) >= threshold
+
+
 def is_logs_slot(slot_bgr, ui_scale=1.0, threshold=0.72):
-    """Return True if `slot_bgr` matches the OSRS Logs sprite."""
+    """
+    Return True if `slot_bgr` contains ANY burnable OSRS logs (Normal, Oak, Willow, Teak,
+    Maple, Mahogany, Yew, Magic, etc.) — and NEVER an axe or tinderbox.
+    Uses both color template matching (`images/logs.png`) and universal log silhouette matching
+    (the 3-log bundle shape shared by all OSRS log types).
+    """
+    if is_axe_slot(slot_bgr, ui_scale=ui_scale):
+        return False
     lg_bgr, lg_mask = _load_rgba_template(LOGS_TEMPLATE_PATH, ui_scale=ui_scale)
     if lg_bgr is None:
         return False
-    return match_masked_template_in_slot(slot_bgr, lg_bgr, lg_mask) >= threshold
+    # 1. Exact color+mask match (Normal logs: ~0.98-1.00)
+    if match_masked_template_in_slot(slot_bgr, lg_bgr, lg_mask) >= threshold:
+        return True
+    # 2. Universal log-bundle silhouette match (Oak/Willow/Teak/Maple/Yew/Magic logs: ~0.95-1.00;
+    #    tinderbox scores ~0.66, axes score ~0.33 -> threshold 0.82 cleanly isolates logs!)
+    slot_mask = _extract_item_silhouette(slot_bgr)
+    return _match_silhouette(slot_mask, lg_mask) >= 0.82
 
 
 def _check_single_slot_occupied(detect_box, ui_scale=1.0):
@@ -537,6 +604,12 @@ def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
     line_blue_px = int(np.count_nonzero(line_blue))
     line_ink_px = int(np.count_nonzero(bottom_ink_mask))
 
+    # Bottom-2-lines ink mask (rel_y = 68%..100%) detects chat scroll even when the same line
+    # (e.g. "You swing your axe at the tree.") prints twice in a row!
+    two_y1 = max(0, min(y1, int(round(bh * 0.68))))
+    two_gray = cv2.cvtColor(chat_bgr[two_y1:y2, 0:x2], cv2.COLOR_BGR2GRAY)
+    two_lines_ink_mask = two_gray < 95
+
     xs = np.where(bottom_ink_mask.any(axis=0))[0]
     if len(xs) >= 2 and chat_width > 0:
         line_width_ratio = float(xs.max() - xs.min()) / float(chat_width)
@@ -546,6 +619,7 @@ def _inspect_chatbox_patch(chat_bgr, bottom_rel_y1, bottom_rel_y2, chat_width):
     return {
         "line_gray": line_gray,
         "bottom_ink_mask": bottom_ink_mask,
+        "two_lines_ink_mask": two_lines_ink_mask,
         "line_width_ratio": line_width_ratio,
         "line_ink_px": line_ink_px,
         "line_blue_px": line_blue_px,
@@ -615,6 +689,8 @@ def detect_standing_trees(screen_bgr, tile_box, panel_left=1400, blacklist=None)
 
     hsv = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+    lap_abs = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
 
     # Angle-invariant forest-olive canopy mask (covers both shaded V~50 and sunlit V~90 sides)
     canopy_mask = ((H >= 25) & (H <= 38) & (S >= 95) & (V >= 12) & (V <= 104)).astype(np.uint8) * 255
@@ -649,10 +725,13 @@ def detect_standing_trees(screen_bgr, tile_box, panel_left=1400, blacklist=None)
             continue
 
         rad = float(dist_tf[cy, cx])
-        rchk = max(10, int(round(rad * 0.60)))
-        patch_v = V[max(0, cy - rchk):min(sh, cy + rchk), max(0, cx - rchk):min(sw, cx + rchk)].astype(np.float32)
-        patch_h = H[max(0, cy - rchk):min(sh, cy + rchk), max(0, cx - rchk):min(sw, cx + rchk)].astype(np.float32)
-        patch_s = S[max(0, cy - rchk):min(sh, cy + rchk), max(0, cx - rchk):min(sw, cx + rchk)].astype(np.float32)
+        rchk = max(10, int(round(min(rad * 0.60, 28.0))))
+        y1c, y2c = max(0, cy - rchk), min(sh, cy + rchk)
+        x1c, x2c = max(0, cx - rchk), min(sw, cx + rchk)
+        patch_v = V[y1c:y2c, x1c:x2c].astype(np.float32)
+        patch_h = H[y1c:y2c, x1c:x2c].astype(np.float32)
+        patch_s = S[y1c:y2c, x1c:x2c].astype(np.float32)
+        patch_lap = lap_abs[y1c:y2c, x1c:x2c]
         if patch_v.size == 0:
             continue
 
@@ -660,18 +739,23 @@ def detect_standing_trees(screen_bgr, tile_box, panel_left=1400, blacklist=None)
         h_med = float(np.median(patch_h))
         s_med = float(np.median(patch_s))
         frac76 = float(np.mean(patch_v <= 76))
+        lap_mean = float(patch_lap.mean())
 
-        # Reject smooth grass/shadows (v_std < 6.5 or h_med > 38.5) AND bright grass/wheat-fence edges (frac76 < 0.22)
-        if v_std < 6.5 or h_med > 38.5 or s_med < 105 or frac76 < 0.22:
+        # Reject:
+        #   - smooth grass / shadows (v_std < 6.5 or h_med > 38.5)
+        #   - bright grass / wheat-fence edges (frac76 < 0.22)
+        #   - grassy hillside slopes / tall-grass tufts (lap_mean < 18.0; real leafy canopies are 25..45!)
+        if v_std < 6.5 or h_med > 38.5 or s_med < 105 or frac76 < 0.22 or lap_mean < 18.0:
             continue
 
         if any(np.hypot(cx - bx, cy - by) < bl_radius_px for bx, by in active_blacklist):
             continue
 
-        # Aim slightly below canopy center (+15% radius) so clicks land squarely on foliage/upper trunk
-        click_y = min(sh - 30, int(round(cy + 0.15 * rad)))
-        hw = max(7, int(round(rad * 0.26)))
-        hh = max(7, int(round(rad * 0.26)))
+        # Keep click point tightly centered inside the dense canopy (+5% radius, ±16% box)
+        # so clicks never drift off the lower edge of a tree onto empty grass!
+        click_y = min(sh - 30, int(round(cy + 0.05 * rad)))
+        hw = max(6, min(18, int(round(rad * 0.16))))
+        hh = max(6, min(18, int(round(rad * 0.16))))
         click_box = (
             max(0, cx - hw),
             max(0, click_y - hh),
@@ -702,14 +786,16 @@ def _tile_has_active_fire(screen_bgr, tile_box):
         return False
     hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    flame = (H >= 4) & (H <= 30) & (S >= 155) & (V >= 175)
-    return int(np.count_nonzero(flame)) >= 30
+    flame = (H >= 4) & (H <= 34) & (S >= 140) & (V >= 140)
+    return int(np.count_nonzero(flame)) >= 22
 
 
-def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=False):
+def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=False, exclude_boxes=None):
     """
-    Find a clear, walkable open grass tile ~1.5..3.5 tiles away from the player's cyan tile.
-    Used during firemaking when a tile is blocked / already has a fire, or to walk back toward trees.
+    Find a clear, walkable, fire-free & tree-free ground tile (sunlit grass, shaded grass, OR dirt path)
+    ~1.8..4.5 tiles away from the player's cyan tile.
+    Explicitly avoids active burning fires and standing tree canopies so the character always moves
+    onto a genuinely burnable clear tile!
     Returns click_box (x1, y1, x2, y2) or None.
     """
     sh, sw = screen_bgr.shape[:2]
@@ -721,32 +807,49 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
 
     hsv = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+    lap_abs = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
     vp_mask = _build_viewport_ui_mask(sh, sw, panel_left, tile_box=tile_box)
 
-    open_grass = (
-        (H >= 30) & (H <= 48)
-        & (S >= 75) & (S <= 155)
-        & (V >= 82) & (V <= 142)
-    ).astype(np.uint8)
-    open_grass = cv2.bitwise_and(open_grass, (vp_mask > 0).astype(np.uint8))
+    # Walkable ground: sunlit grass, shaded grass, OR dirt paths/roads
+    grass_ground = (H >= 26) & (H <= 52) & (S >= 65) & (S <= 160) & (V >= 58) & (V <= 155)
+    dirt_ground = (H >= 14) & (H <= 32) & (S >= 35) & (S <= 105) & (V >= 85) & (V <= 165)
+    walkable = (grass_ground | dirt_ground).astype(np.uint8)
+
+    # Active fire flames mask (dilated so we never click on or adjacent to a burning fire!)
+    flame_mask = ((H >= 4) & (H <= 34) & (S >= 140) & (V >= 140)).astype(np.uint8)
+    flame_dil = cv2.dilate(flame_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
+
+    # Standing tree canopy mask (dilated so we never click into a tree!)
+    canopy_mask = ((H >= 25) & (H <= 38) & (S >= 95) & (V >= 12) & (V <= 104)).astype(np.uint8)
+    canopy_dil = cv2.dilate(canopy_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+
+    walkable = cv2.bitwise_and(walkable, (vp_mask > 0).astype(np.uint8))
+    walkable[flame_dil > 0] = 0
+    walkable[canopy_dil > 0] = 0
 
     if prefer_east:
-        offsets = [
-            (3.0, 0.0), (2.5, -1.0), (2.5, 1.0), (2.0, 0.0),
-            (3.5, -1.0), (3.5, 1.0), (1.5, -1.5), (1.5, 1.5),
-        ]
+        ring1 = [(2.8, 0.0), (2.4, -1.2), (2.4, 1.2), (2.0, 0.0)]
+        ring2 = [(3.8, 0.0), (3.5, -1.5), (3.5, 1.5), (1.8, -2.0), (1.8, 2.0)]
     else:
-        offsets = [
-            (0.0, -1.8), (0.0, 1.8), (1.8, -1.2), (1.8, 1.2),
-            (2.2, 0.0), (-1.8, -1.5), (-1.8, 1.5), (0.0, -2.8), (0.0, 2.8),
+        # Ring 1: fresh parallel firemaking lane (North/South/East/diagonals); Ring 2: wider escape if crowded!
+        ring1 = [
+            (0.0, -2.0), (0.0, 2.0), (2.0, -1.5), (2.0, 1.5),
+            (2.4, 0.0), (-2.0, -1.5), (-2.0, 1.5), (-2.4, 0.0),
         ]
-        random.shuffle(offsets[:4])
+        ring2 = [
+            (0.0, -3.2), (0.0, 3.2), (3.2, -1.8), (3.2, 1.8),
+            (3.6, 0.0), (-3.2, -1.8), (-3.2, 1.8), (0.0, -4.2), (0.0, 4.2),
+        ]
+        random.shuffle(ring1)
+        random.shuffle(ring2)
 
+    offsets = ring1 + ring2
     half_w = max(12, int(round(tw * 0.36)))
     half_h = max(12, int(round(th * 0.36)))
 
     best_box = None
-    best_frac = 0.62
+    best_score = 0.52  # Require >= 52% clean walkable ground (zero fire, zero tree canopy)
 
     for dx, dy in offsets:
         cx = int(round(pcx + dx * tw))
@@ -759,12 +862,23 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
             continue
         if vp_mask[cy, cx] == 0:
             continue
-        patch = open_grass[y1:y2, x1:x2]
+        if exclude_boxes and any(
+            np.hypot(cx - ((eb[0] + eb[2]) / 2.0), cy - ((eb[1] + eb[3]) / 2.0)) < max(30.0, 0.8 * min(tw, th))
+            for eb in exclude_boxes
+        ):
+            continue
+        # Reject immediately if ANY active fire flame pixel is inside or right next to this tile
+        if np.any(flame_dil[y1:y2, x1:x2] > 0):
+            continue
+        patch = walkable[y1:y2, x1:x2]
         if patch.size == 0:
             continue
+        # Also reject high-texture non-ground obstacles (e.g., fences/walls/bushes)
+        if float(lap_abs[y1:y2, x1:x2].mean()) > 22.0:
+            continue
         frac = float(np.mean(patch > 0))
-        if frac > best_frac:
-            best_frac = frac
+        if frac > best_score:
+            best_score = frac
             ch = max(7, int(round(tw * 0.14)))
             cv_h = max(7, int(round(th * 0.14)))
             best_box = (
@@ -773,10 +887,78 @@ def find_open_grass_tile(screen_bgr, tile_box, panel_left=1400, prefer_east=Fals
                 min(sw - 1, cx + ch),
                 min(sh - 1, cy + cv_h),
             )
-            if frac >= 0.90:
+            if frac >= 0.88:
                 break
 
     return best_box
+
+
+def _move_off_blocked_fire_tile(click_fn, panel_left, last_tile_box, reason_label=""):
+    """
+    Move the character onto a verified fire-free, tree-free walkable tile (trying up to 2 distinct
+    directions if the first click didn't produce walking motion — e.g. blocked by a fence or stray
+    'Use Tinderbox' cursor).
+    Returns updated `last_tile_box`.
+    """
+    global status_text
+    status_text = "MOVE CLEAR TILE"
+    tried_boxes = []
+
+    for move_try in range(2):
+        if not running:
+            break
+        shot = pyautogui.screenshot()
+        scr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+        sh, sw = scr.shape[:2]
+        tile_box, found_fresh = _get_player_tile_with_fallback(scr, panel_left, last_tile_box)
+        if found_fresh:
+            last_tile_box = tile_box
+
+        clear_box = find_open_grass_tile(
+            scr, tile_box, panel_left=panel_left, prefer_east=False, exclude_boxes=tried_boxes
+        )
+        if clear_box is None:
+            time.sleep(random.uniform(0.35, 0.50))
+            continue
+
+        tried_boxes.append(clear_box)
+        prev_bg = _capture_player_surround_gray(tile_box, sw, sh)
+        print(f"[AutoWoodcut] {reason_label} -> moving to clear tile {clear_box} (try {move_try + 1})")
+        click_fn(clear_box)
+
+        # Verify the character actually started moving & then settled on the new tile
+        moved = False
+        move_start = time.time()
+        stopped_since = None
+        time.sleep(0.28)
+        while running and (time.time() - move_start) < 2.4:
+            cur_bg = _capture_player_surround_gray(tile_box, sw, sh)
+            if prev_bg is not None and cur_bg is not None and cur_bg.shape == prev_bg.shape:
+                motion = float(np.mean(np.abs(cur_bg.astype(np.float32) - prev_bg.astype(np.float32))))
+                if motion >= 2.5:
+                    moved = True
+                    stopped_since = None
+                elif moved and motion < 1.8:
+                    if stopped_since is None:
+                        stopped_since = time.time()
+                    elif (time.time() - stopped_since) >= 0.35:
+                        break
+                elif not moved and (time.time() - move_start) >= 0.85:
+                    # First click didn't move character (e.g. obstacle or stray 'Use Tinderbox' state)
+                    break
+            prev_bg = cur_bg
+            time.sleep(0.14)
+
+        if moved:
+            # Refresh player tile box after arriving
+            shot2 = pyautogui.screenshot()
+            scr2 = cv2.cvtColor(np.array(shot2), cv2.COLOR_RGB2BGR)
+            new_tile, fresh2 = _get_player_tile_with_fallback(scr2, panel_left, last_tile_box)
+            if fresh2:
+                last_tile_box = new_tile
+            return last_tile_box
+
+    return last_tile_box
 
 
 def _get_player_tile_with_fallback(screen_bgr, panel_left, last_tile_box):
@@ -790,6 +972,34 @@ def _get_player_tile_with_fallback(screen_bgr, panel_left, last_tile_box):
     cx = max(200, int(panel_left) // 2)
     cy = sh // 2
     return (cx - 32, cy - 28, cx + 32, cy + 28), False
+
+
+def _capture_player_surround_gray(tile_box, screen_w, screen_h):
+    """
+    Capture a small grayscale ring around the player's cyan tile (masking out the player tile itself
+    so idle/chopping character animations are excluded).
+    Comparing consecutive frames cleanly detects walking (3D ground scrolling -> mean diff >= 3.0)
+    vs stopped (3D ground frozen -> mean diff < 2.0)!
+    """
+    tx1, ty1, tx2, ty2 = tile_box
+    pcx = (tx1 + tx2) // 2
+    pcy = (ty1 + ty2) // 2
+    hw, hh = 110, 85
+    rx1 = max(0, pcx - hw)
+    ry1 = max(0, pcy - hh)
+    rx2 = min(screen_w, pcx + hw)
+    ry2 = min(screen_h, pcy + hh)
+    if (rx2 - rx1) < 40 or (ry2 - ry1) < 40:
+        return None
+    shot = pyautogui.screenshot(region=(rx1, ry1, rx2 - rx1, ry2 - ry1))
+    gray = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2GRAY)
+    # Zero out the player's own tile (+ small margin) so swinging/idle animation never looks like walking
+    px1 = max(0, (tx1 - 12) - rx1)
+    py1 = max(0, (ty1 - 16) - ry1)
+    px2 = min(gray.shape[1], (tx2 + 12) - rx1)
+    py2 = min(gray.shape[0], (ty2 + 12) - ry1)
+    gray[py1:py2, px1:px2] = 0
+    return gray
 
 
 # ---------------------------------------------------------------------------
@@ -962,16 +1172,29 @@ def burn_inventory_logs(
 
     ordered_slots = get_slots_fn(zigzag=True, detect_hw_base=26, detect_hh_base=24)
     log_slots = []
+    skipped_axes = []
     for row, col, detect_box, click_box in ordered_slots:
         rc = (row, col)
         if rc == tb_rc or rc in locked_slots:
             continue
         info = inv_state.get(rc)
-        if info and info["occupied"]:
-            log_slots.append((rc, detect_box, click_box))
+        if not (info and info["occupied"]):
+            continue
+        # Hard guard: NEVER use Tinderbox on an axe (even if user equipped/moved an axe mid-session!)
+        # and ONLY burn slots that actually match the OSRS logs sprite/silhouette (Normal/Oak/Willow/Yew/etc.)
+        if is_axe_slot(info["bgr"], ui_scale=ui_scale):
+            locked_slots.add(rc)
+            skipped_axes.append(rc)
+            continue
+        if not is_logs_slot(info["bgr"], ui_scale=ui_scale):
+            continue
+        log_slots.append((rc, detect_box, click_box))
+
+    if skipped_axes:
+        print(f"[AutoWoodcut] Auto-locked axe slot(s) {skipped_axes} so Tinderbox will never click them.")
 
     if not log_slots:
-        print("[AutoWoodcut] No unlocked log slots found to burn.")
+        print("[AutoWoodcut] No burnable log slots found in inventory.")
         return 0, last_tile_box
 
     # Locate chatbox parchment bounds (normal chatbox, height ~150..178px; refreshed after Phase 1 if a level-up banner was up)
@@ -1001,34 +1224,42 @@ def burn_inventory_logs(
         status_text = f"FIRE {fires_lit + 1}/{total_logs}"
         burned = False
 
-        for attempt in range(3):
+        for attempt in range(4):
             if not running:
                 break
 
-            # Step to a clear open grass tile on retry (or if starting on top of an active fire)
+            # On retry -> ALWAYS move to a verified fire-free clear tile (and verify character actually moved!)
             if attempt > 0:
-                status_text = "MOVE CLEAR TILE"
-                shot = pyautogui.screenshot()
-                scr = cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
-                tile_box, found_fresh = _get_player_tile_with_fallback(scr, panel_left, last_tile_box)
-                if found_fresh:
-                    last_tile_box = tile_box
-                grass_box = find_open_grass_tile(scr, tile_box, panel_left=panel_left, prefer_east=False)
-                if grass_box is not None:
-                    print(f"[AutoWoodcut] Blocked tile on {rc} (attempt {attempt}) -> stepping to open grass {grass_box}")
-                    click_fn(grass_box)
-                    time.sleep(random.uniform(1.0, 1.3))
-                else:
-                    time.sleep(random.uniform(0.4, 0.6))
-            elif fires_lit == 0:
-                tile_box, found_fresh = _get_player_tile_with_fallback(scr0, panel_left, last_tile_box)
-                if found_fresh:
-                    last_tile_box = tile_box
-                if _tile_has_active_fire(scr0, tile_box):
-                    grass_box = find_open_grass_tile(scr0, tile_box, panel_left=panel_left, prefer_east=False)
-                    if grass_box is not None:
-                        click_fn(grass_box)
-                        time.sleep(random.uniform(1.0, 1.25))
+                last_tile_box = _move_off_blocked_fire_tile(
+                    click_fn=click_fn,
+                    panel_left=panel_left,
+                    last_tile_box=last_tile_box,
+                    reason_label=f"Blocked/fire tile on {rc} (attempt {attempt})",
+                )
+            else:
+                # Before EVERY log (not just the first!), fast-check if we're currently standing on an active fire!
+                if last_tile_box is not None:
+                    tx1, ty1, tx2, ty2 = last_tile_box
+                    tshot = pyautogui.screenshot(region=(max(0, tx1), max(0, ty1), max(4, tx2 - tx1), max(4, ty2 - ty1)))
+                    tbgr = cv2.cvtColor(np.array(tshot), cv2.COLOR_RGB2BGR)
+                    if _tile_has_active_fire(tbgr, (0, 0, tbgr.shape[1], tbgr.shape[0])):
+                        last_tile_box = _move_off_blocked_fire_tile(
+                            click_fn=click_fn,
+                            panel_left=panel_left,
+                            last_tile_box=last_tile_box,
+                            reason_label="Standing on active fire",
+                        )
+                elif fires_lit == 0:
+                    tile_box, found_fresh = _get_player_tile_with_fallback(scr0, panel_left, last_tile_box)
+                    if found_fresh:
+                        last_tile_box = tile_box
+                    if _tile_has_active_fire(scr0, tile_box):
+                        last_tile_box = _move_off_blocked_fire_tile(
+                            click_fn=click_fn,
+                            panel_left=panel_left,
+                            last_tile_box=last_tile_box,
+                            reason_label="Starting on active fire",
+                        )
 
             # Snapshot XP bar digits & any still-floating FM XP icon BEFORE clicking Tinderbox -> Log
             prev_digits_mask = (
@@ -1214,6 +1445,9 @@ def autowoodcut_worker(
                 empty_tree_scans = 0
                 if not running:
                     break
+                if fires_lit == 0:
+                    # Avoid tight retry spam if inventory is full of non-burnable items or missing Tinderbox
+                    time.sleep(1.5)
                 continue
 
             # Capture full screen to locate player cyan tile, XP bar, chatbox, and nearby standing trees
@@ -1300,10 +1534,13 @@ def autowoodcut_worker(
             )
 
             # Two-Phase Woodcutting Monitor:
-            #   Phase 1 (Walking -> "You swing your axe at the tree."): waits walk_timeout for arrival.
-            #   Phase 2 (Actively Chopping): NEVER leaves the tree prematurely! Waits up to 25s per log
-            #           for Woodcutting XP drop OR "You get some <x> logs." OR Level-Up OR inventory +1,
-            #           and keeps chopping multi-log trees (Oak/Willow/Yew/etc.) until they fall!
+            #   Phase 1 (Walking -> "You swing your axe at the tree."):
+            #     Tracks 3D ground motion around the player tile. Once the character stops moving,
+            #     "You swing your axe at the tree." must appear within ~1.25s; if it does NOT appear,
+            #     we immediately know it clicked an empty spot/stump and blacklist + retry without stalling!
+            #   Phase 2 (Actively Chopping):
+            #     NEVER leaves the tree prematurely! Waits up to 25s per log for Woodcutting XP drop OR
+            #     "You get some <x> logs." OR Level-Up OR inventory +1, and stays on multi-log trees until felled!
             chop_start = time.time()
             last_progress_time = chop_start
             last_canopy_check = chop_start
@@ -1313,10 +1550,16 @@ def autowoodcut_worker(
             digits_changed_streak = 0
             wc_icon_absent_frames = 0 if prev_wc_icon_y is not None else 2
 
+            # Movement tracking for Phase 1 (detect when character stops walking beside target)
+            prev_bg_gray = _capture_player_surround_gray(tile_box, sw, sh)
+            last_motion_check = chop_start
+            was_moving = False
+            stopped_since = None
+
             walk_timeout = min(9.0, max(5.2, 3.6 + target["dist_tiles"] * 0.55))
             chop_per_log_timeout = 25.0
             hard_max_cycle = 90.0  # Generous cap for multi-log Oak/Willow/Yew trees
-            time.sleep(random.uniform(0.45, 0.60))
+            time.sleep(random.uniform(0.35, 0.45))
 
             while running:
                 now = time.time()
@@ -1333,17 +1576,19 @@ def autowoodcut_worker(
                         if cur_chat["total_blue_px"] >= 100 and prev_blue_px < 60:
                             log_gained_reason = f"wc_levelup (blue={cur_chat['total_blue_px']}px)"
                         else:
-                            prev_ink = prev_chat_state["bottom_ink_mask"]
-                            cur_ink = cur_chat["bottom_ink_mask"]
+                            # Compare bottom 2 lines so back-to-back identical lines ("You swing..." twice) still register!
+                            prev_two = prev_chat_state.get("two_lines_ink_mask", prev_chat_state["bottom_ink_mask"])
+                            cur_two = cur_chat.get("two_lines_ink_mask", cur_chat["bottom_ink_mask"])
                             ink_diff = (
-                                int(np.count_nonzero(cur_ink != prev_ink))
-                                if cur_ink.shape == prev_ink.shape
+                                int(np.count_nonzero(cur_two != prev_two))
+                                if cur_two.shape == prev_two.shape
                                 else 999
                             )
                             if ink_diff >= 35:
                                 kind = classify_woodcut_chat_line(cur_chat["line_gray"], ui_scale=ui_scale)
                                 if kind == "swing" and not swinging:
                                     swinging = True
+                                    stopped_since = None
                                     last_progress_time = now
                                     prev_chat_state = cur_chat
                                     prev_blue_px = cur_chat["total_blue_px"]
@@ -1402,6 +1647,7 @@ def autowoodcut_worker(
                 if log_gained_reason is not None:
                     gained_any_log = True
                     swinging = True
+                    stopped_since = None
                     last_progress_time = now
                     if cur_occ > last_occ:
                         last_occ = cur_occ
@@ -1449,6 +1695,32 @@ def autowoodcut_worker(
                         break
                     last_canopy_check = time.time()
                     continue
+
+                # --- Phase 1 Movement-Stopped Verification (detects clicking an empty spot / stump!) ---
+                # Normally "You swing your axe at the tree." prints immediately once the character stops
+                # moving beside the tree. If the player stops moving for >= 1.25s without that message
+                # (and chatbox is anchored), we clicked an empty spot -> blacklist & retry immediately!
+                if not swinging and not gained_any_log and chat_info is not None and (now - last_motion_check) >= 0.18:
+                    last_motion_check = now
+                    cur_bg_gray = _capture_player_surround_gray(tile_box, sw, sh)
+                    if prev_bg_gray is not None and cur_bg_gray is not None and cur_bg_gray.shape == prev_bg_gray.shape:
+                        motion = float(np.mean(np.abs(cur_bg_gray.astype(np.float32) - prev_bg_gray.astype(np.float32))))
+                        if motion >= 2.8:
+                            was_moving = True
+                            stopped_since = None
+                        elif motion < 2.0:
+                            if stopped_since is None:
+                                stopped_since = now
+                            stopped_dur = now - stopped_since
+                            # If walked and stopped for >= 1.25s, OR never moved at all for >= 1.8s -> missed tree!
+                            if (was_moving and stopped_dur >= 1.25) or (not was_moving and (now - chop_start) >= 1.8 and stopped_dur >= 1.25):
+                                blacklist.append((tx, ty, now + 12.0))
+                                print(
+                                    f"[AutoWoodcut] Stopped moving ({stopped_dur:.2f}s) without 'You swing your axe at the tree.' "
+                                    f"-> empty spot/missed tree at ({tx},{ty})! Blacklisting & retrying."
+                                )
+                                break
+                    prev_bg_gray = cur_bg_gray
 
                 # --- Periodic stump check while actively swinging (in case another player felled our tree!) ---
                 if swinging and (now - last_canopy_check) >= 1.8 and (now - last_progress_time) >= 2.0:
