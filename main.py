@@ -14,6 +14,7 @@ import tkinter as tk
 from tqdm import tqdm
 import automine
 import autowoodcut
+import autofish
 import bank_architect
 from bank_architect import toggle_bank_architect
 
@@ -1858,6 +1859,9 @@ def emergency_logout(source="manual"):
     if getattr(autowoodcut, "running", False):
         autowoodcut.running = False
         autowoodcut.status_text = "OFF"
+    if getattr(autofish, "running", False):
+        autofish.running = False
+        autofish.status_text = "OFF"
     _combo_dwell_pause_until = time.time() + 0.8
 
     logout_tab_box, logout_btn_box = _get_logout_boxes()
@@ -2752,6 +2756,9 @@ def emergency_teleport(source="manual"):
     if getattr(autowoodcut, "running", False):
         autowoodcut.running = False
         autowoodcut.status_text = "OFF"
+    if getattr(autofish, "running", False):
+        autofish.running = False
+        autofish.status_text = "OFF"
 
     # Use pre-cached Wilderness level for zero screenshot latency; only do a quick 10ms read if never scanned yet
     wild_lvl = _current_wild_level
@@ -3104,6 +3111,19 @@ def _ensure_inventory_tab_open(max_retries=2):
     return _is_inventory_tab_open()
 
 
+def on_f2_press(e):
+    """F2: Toggle Auto-Fish (fishes nearest Shrimp/Net spot with XP drop & chat detection, Shift-drops fish when full)."""
+    if e.event_type == keyboard.KEY_DOWN:
+        autofish.toggle_autofish(
+            get_slots_fn=get_inventory_slot_boxes,
+            click_fn=fast_click_spot,
+            get_panel_left_fn=_get_panel_left_x,
+            get_ui_scale_fn=lambda: ui_scale,
+            is_inv_open_fn=_is_inventory_tab_open,
+            ensure_inv_open_fn=_ensure_inventory_tab_open,
+        )
+
+
 def on_f3_press(e):
     """F3: Toggle Auto-Woodcut mode between AUTO (nearest trees) and MARKED (Green trees -> Red fire tiles -> Return)."""
     if e.event_type == keyboard.KEY_DOWN:
@@ -3144,6 +3164,7 @@ bind_numpad_key("numpad 3", on_numpad3_press)
 bind_numpad_key("numpad 4", on_numpad4_press)
 bind_numpad_key("numpad 5", on_numpad5_press)
 bind_numpad_key("numpad 6", on_numpad6_press)
+keyboard.on_press_key("f2", on_f2_press)
 keyboard.on_press_key("f3", on_f3_press)
 keyboard.on_press_key("f4", on_f4_press)
 keyboard.on_press_key("f5", on_f5_press)
@@ -3158,7 +3179,7 @@ keyboard.on_press_key("`", toggle_auto_overhead_watcher)
 keyboard.on_press_key("esc", on_esc_press)
 print(
     "Listening for Numpad 0 (Melee+Spec), Numpad 1-3 (Mage/Range/Melee), Numpad 4-6 (Prot Mage/Range/Melee), "
-    "F3 (WC Mode: Auto/Marked), F4 (Woodcut+FM), F5 (Auto-Mine), F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
+    "F2 (Auto-Fish Shrimp), F3 (WC Mode: Auto/Marked), F4 (Woodcut+FM), F5 (Auto-Mine), F6 (Bank Architect Auto-Sort), F7 (Inv Debug), F8 (Combo Eat), F9 (AGS->Gmaul), ` (Auto-Style Switch), Esc, "
     "F10 (refresh), F11 (PKer alarm), and F12 (Ice/Blood Barrage). Press Ctrl+C to exit."
 )
 
@@ -3224,6 +3245,7 @@ def start_always_on_top_overlay():
             ("num5", "Numpad 5", "Prot Range"),
             ("num6", "Numpad 6", "Prot Melee"),
             ("tilde", "` (Tilde)", "Auto-Style Switch"),
+            ("f2", "F2", "Auto-Fish"),
             ("f3", "F3", "WC Mode"),
             ("f4", "F4", "Woodcut + FM"),
             ("f5", "F5", "Powerminer"),
@@ -3314,6 +3336,14 @@ def start_always_on_top_overlay():
                 val_labels["tilde"].config(
                     text=f"Auto-Style: {'ON [ARMED]' if auto_overhead_watching else 'OFF'}",
                     fg="#98c379" if auto_overhead_watching else "#abb2bf",
+                )
+
+                # F2 Auto-Fish (Shrimp + Shift-drop)
+                af_on = bool(getattr(autofish, "running", False))
+                af_status = getattr(autofish, "status_text", "RUNNING") if af_on else "OFF"
+                val_labels["f2"].config(
+                    text=f"Auto-Fish:  {af_status}",
+                    fg="#98c379" if af_on else "#abb2bf",
                 )
 
                 # F3 Woodcut Mode (AUTO vs MARKED G/R)
